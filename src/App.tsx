@@ -16,8 +16,6 @@ import { StoreAdminLogin } from "@/components/admin/StoreAdminLogin";
 import { ToastContainer } from "@/components/common/Toast";
 import { OfflineIndicator } from "@/components/common/OfflineIndicator";
 import { PWAInstallButton } from "@/components/common/PWAInstallButton";
-import { AppUpdateBanner, ForceAppUpdateButton } from "@/components/common/AppUpdateBanner";
-import { useAppUpdate } from "@/hooks/useAppUpdate";
 import { PullToRefresh } from "@/components/common/PullToRefresh";
 import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 import type { Product, Order, Tenant } from "@/types";
@@ -463,9 +461,7 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
             <span>•</span>
             <span>Cardápio Digital Oficial</span>
           </div>
-          <div className="flex items-center gap-3 flex-wrap justify-center">
-            <ForceAppUpdateButton variant="footer-light" />
-            <span>•</span>
+          <div className="flex items-center gap-3">
             <button
               onClick={onStoreAdminClick}
               className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition text-[11px] underline"
@@ -492,13 +488,6 @@ function AppContent() {
     toasts,
     dismissToast,
   } = useStore();
-
-  const {
-    hasUpdate,
-    isUpdating,
-    applyUpdate,
-    dismissBanner,
-  } = useAppUpdate();
 
   const getInitialView = (): View => {
     if (typeof window === "undefined") return "portal";
@@ -803,12 +792,6 @@ function AppContent() {
 
   return (
     <>
-      <AppUpdateBanner
-        visible={hasUpdate}
-        isUpdating={isUpdating}
-        onUpdate={applyUpdate}
-        onDismiss={dismissBanner}
-      />
       {renderMainView()}
       <OfflineIndicator />
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

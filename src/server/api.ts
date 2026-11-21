@@ -15,7 +15,6 @@ import {
 } from "./geminiMenu";
 import type { Env, Order, OrderStatus, TenantStatus, OrderItem, User } from "./types";
 import { isAllowedOrigin, sanitizeErrorMessage } from "./security";
-import { APP_VERSION } from "../config/appVersion";
 
 export const api = new Hono<{ Bindings: Env; Variables: { user?: User } }>();
 
@@ -329,65 +328,6 @@ export function normalizeOrderStatus(statusInput: string): OrderStatus {
 // -----------------------------------------------------------------------------
 // 1. HEALTH CHECK & STATUS DOS RECURSOS CLOUDFLARE (D1 & KV)
 // -----------------------------------------------------------------------------
-
-let cachedAssetEntryScript: string | null = null;
-let hasResolvedAssetEntry = false;
-
-async function resolveAssetEntryScript(c: any): Promise<string | null> {
-  if (hasResolvedAssetEntry) {
-    return cachedAssetEntryScript;
-  }
-
-  try {
-    if (c.env?.ASSETS?.fetch) {
-      const indexUrl = new URL("/index.html", c.req.url).toString();
-      const assetRes = await c.env.ASSETS.fetch(new Request(indexUrl));
-      if (assetRes.ok) {
-        const html = await assetRes.text();
-        const match = html.match(/<script[^>]+type=["']module["'][^>]+src=["']([^"']*\/assets\/[^"']+\.js)["']/i)
-          || html.match(/<script[^>]+src=["']([^"']*\/assets\/[^"']+\.js)["']/i);
-        if (match && match[1]) {
-          cachedAssetEntryScript = match[1];
-          hasResolvedAssetEntry = true;
-          return cachedAssetEntryScript;
-        }
-      }
-    }
-  } catch {
-    // Ignora caso ASSETS não esteja disponível neste runtime
-  }
-
-  cachedAssetEntryScript = null;
-  hasResolvedAssetEntry = true;
-  return null;
-}
-
-api.get("/version", async (c) => {
-  const configuredVersion =
-    c.env?.APP_VERSION ||
-    (typeof process !== "undefined" ? process.env?.APP_VERSION : undefined);
-  const entryScript = await resolveAssetEntryScript(c);
-
-  let derivedVersion = configuredVersion ? String(configuredVersion).trim() : APP_VERSION;
-  if (!configuredVersion && entryScript) {
-    const hashMatch = entryScript.match(/-([A-Za-z0-9_-]{6,})\.js$/);
-    if (hashMatch && hashMatch[1]) {
-      derivedVersion = `${APP_VERSION}-${hashMatch[1]}`;
-    }
-  }
-
-  c.header("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-  c.header("Pragma", "no-cache");
-  c.header("Expires", "0");
-
-  return c.json({
-    success: true,
-    version: derivedVersion,
-    appVersion: APP_VERSION,
-    entryScript,
-    timestamp: Date.now(),
-  }, 200);
-});
 
 api.get("/health", (c) => {
   const hasD1 = Boolean(c.env?.DB);

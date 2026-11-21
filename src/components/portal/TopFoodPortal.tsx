@@ -20,7 +20,6 @@ import { PortalCarouselSkeleton, PortalStoreListSkeleton } from "./PortalSkeleto
 import type { EstablishmentCategory, Tenant, TopSellingProduct, Product } from "@/types";
 import { Store, SearchX, Search, X, ChevronLeft, ChevronRight, Flame, ShoppingBag, ArrowRight, UtensilsCrossed } from "lucide-react";
 import { PWAInstallButton } from "@/components/common/PWAInstallButton";
-import { ForceAppUpdateButton } from "@/components/common/AppUpdateBanner";
 import { PullToRefresh } from "@/components/common/PullToRefresh";
 import { getSafeDisplayName, getSafeSlug, isImageLogoUrl, formatCurrency } from "@/utils/storeFormat";
 
@@ -1053,9 +1052,7 @@ export function TopFoodPortal({
             <span>O Portal do Delivery Multi-Lojas</span>
           </div>
 
-          <div className="flex items-center gap-3 sm:gap-4 text-[11px] flex-wrap justify-center">
-            <ForceAppUpdateButton variant="footer-light" />
-            <span>•</span>
+          <div className="flex items-center gap-4 text-[11px]">
             <button
               type="button"
               onClick={onStoreAdminClick}

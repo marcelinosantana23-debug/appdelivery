@@ -45,7 +45,6 @@ import { SuperAdminPanel } from "./SuperAdminPanel";
 import { StoreQrCodePlate } from "./StoreQrCodePlate";
 import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 import { GlobalReloadButton } from "@/components/common/GlobalReloadButton";
-import { ForceAppUpdateButton } from "@/components/common/AppUpdateBanner";
 import type { Tenant } from "@/types";
 
 interface AdminPanelProps {
@@ -632,12 +631,6 @@ export function AdminPanel({ onExit, onGoToSuperAdmin, onViewStoreFront, initial
           >
             Configurações
           </TabButton>
-
-          <ForceAppUpdateButton
-            variant="admin-dark"
-            label="Atualizar Aplicativo"
-            className="ml-auto"
-          />
         </div>
       </nav>
 
