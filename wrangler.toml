@@ -1,20 +1,13 @@
 name = "top-food"
-compatibility_date = "2024-09-01"
+compatibility_date = "2025-02-01"
 main = "src/worker.ts"
 
 [vars]
 PLATFORM_NAME = "Top Food Multi-tenant"
 ENVIRONMENT = "production"
-JWT_SECRET = "topfood-jwt-secret-cloudflare-production-2026"
-
-[durable_objects]
-bindings = [
-  { name = "ORDER_HUB", class_name = "OrderHub" }
-]
-
-[[migrations]]
-tag = "v1"
-new_classes = ["OrderHub"]
+# Configure segredos sensíveis no painel da Cloudflare Workers (Settings -> Variables & Secrets) ou via CLI:
+# npx wrangler secret put JWT_SECRET
+# npx wrangler secret put GEMINI_API_KEY
 
 # Cloudflare D1 Database Binding
 [[d1_databases]]
@@ -22,6 +15,15 @@ binding = "DB"
 database_name = "delivery_db"
 database_id = "f9d56732-ee68-4120-99c2-2bad2de74d8b"
 migrations_dir = "migrations"
+
+# Durable Object: hub SSE em tempo real (ponte entre isolates - sincronização instantânea lojista -> cliente)
+[[durable_objects.bindings]]
+name = "ORDER_HUB"
+class_name = "OrderHub"
+
+[[migrations]]
+tag = "v1-order-hub"
+new_sqlite_classes = ["OrderHub"]
 
 # Cloudflare KV Namespace Binding (para cache e configurações rápidas de tenant)
 [[kv_namespaces]]

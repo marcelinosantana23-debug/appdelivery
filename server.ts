@@ -146,7 +146,7 @@ async function startServer() {
         PLATFORM_NAME: "Top Food Multi-tenant",
         ENVIRONMENT: process.env.NODE_ENV || "development",
         GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-        JWT_SECRET: process.env.JWT_SECRET || "topfood-jwt-secret",
+        JWT_SECRET: process.env.JWT_SECRET,
       });
 
       res.status(response.status);

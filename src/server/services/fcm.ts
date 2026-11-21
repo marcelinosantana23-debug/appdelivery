@@ -165,19 +165,20 @@ export async function sendNewOrderPushNotification(
     let failedCount = 0;
 
     // 3. Credenciais do FCM (via variáveis de ambiente ou secrets)
+    const procEnv = typeof process !== "undefined" ? process.env : undefined;
     const fcmServerKey =
       env?.FCM_SERVER_KEY ||
-      process.env.FCM_SERVER_KEY ||
+      procEnv?.FCM_SERVER_KEY ||
       env?.FIREBASE_SERVER_KEY ||
-      process.env.FIREBASE_SERVER_KEY;
+      procEnv?.FIREBASE_SERVER_KEY;
 
     const fcmV1BearerToken =
       env?.FCM_V1_ACCESS_TOKEN ||
-      process.env.FCM_V1_ACCESS_TOKEN;
+      procEnv?.FCM_V1_ACCESS_TOKEN;
 
     const fcmProjectId =
       env?.FIREBASE_PROJECT_ID ||
-      process.env.FIREBASE_PROJECT_ID ||
+      procEnv?.FIREBASE_PROJECT_ID ||
       "topfood-delivery";
 
     // 4. Dispara a notificação para cada dispositivo ativo da sessão do lojista

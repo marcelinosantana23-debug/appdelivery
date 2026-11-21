@@ -64,7 +64,7 @@ export function StoreQrCodePlate({
     ? (tenants.find((t) => t.id === selectedTenantId) ||
        propTenant ||
        currentTenant ||
-       (config?.slug ? ({ ...config, id: config.slug } as unknown as Tenant) : null) || null)
+       (config?.slug ? ({ ...config, id: config.slug } as unknown as Tenant) : null))
     : (currentTenant || (config?.slug ? ({ ...config, id: config.slug } as unknown as Tenant) : null) || propTenant || null);
 
   const storeName = getSafeDisplayName(

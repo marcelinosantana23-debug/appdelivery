@@ -137,6 +137,7 @@ export interface Product {
   image?: string;
   category?: string;
   available?: boolean;
+  popular?: boolean;
   options?: ProductOption[];
   addonGroupIds?: string[];
   addonGroups?: AddonGroup[];
@@ -144,7 +145,6 @@ export interface Product {
   ordem?: number;
   order?: number;
   createdAt?: number;
-  popular?: boolean;
 }
 
 export interface Category {
@@ -211,6 +211,8 @@ export interface Order {
   customerName: string;
   customerPhone: string;
   orderType: OrderType;
+  /** Tipo canônico salvo/derivado do banco: 'delivery' | 'retirada' | 'mesa' */
+  tipo_pedido?: "delivery" | "retirada" | "mesa";
   tableNumber?: string;
   table_number?: string;
   mesa?: string;
@@ -286,11 +288,26 @@ export interface CloudflareKVNamespace {
   delete(key: string): Promise<void>;
 }
 
+// Durable Objects (tipagem mínima para não depender de @cloudflare/workers-types)
+export interface DurableObjectIdLike {
+  toString(): string;
+}
+
+export interface DurableObjectStubLike {
+  fetch(input: Request | string, init?: RequestInit): Promise<Response>;
+}
+
+export interface DurableObjectNamespaceLike {
+  idFromName(name: string): DurableObjectIdLike;
+  get(id: DurableObjectIdLike): DurableObjectStubLike;
+}
+
 export interface Env {
   DB?: CloudflareD1Database;
+  /** Hub de eventos em tempo real (Durable Object) - ponte SSE entre isolates do Workers */
+  ORDER_HUB?: DurableObjectNamespaceLike;
   KV?: CloudflareKVNamespace;
   STORE_KV?: CloudflareKVNamespace;
-  ORDER_HUB?: any;
   ASSETS?: { fetch: (req: Request | string) => Promise<Response> };
   __STATIC_CONTENT?: unknown;
   PLATFORM_NAME?: string;
@@ -349,6 +366,7 @@ export interface TopSellingProduct {
   description?: string;
   category?: string;
   available?: boolean;
+  popular?: boolean;
   options?: ProductOption[];
   addonGroupIds?: string[];
   tenantId: string;
@@ -359,13 +377,12 @@ export interface TopSellingProduct {
   tenantIsOpen?: boolean;
   tenantDeliveryFee?: number;
   tenantDeliveryTime?: string;
+  deliveryFee?: number;
+  deliveryTime?: string;
   location?: string;
   localidade?: string;
   totalSold: number;
   rank?: number;
-  popular?: boolean;
-  deliveryFee?: number;
-  deliveryTime?: string;
 }
 
 export interface FeaturedStoreRanked extends Tenant {

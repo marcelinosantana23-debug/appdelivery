@@ -1,5 +1,3 @@
-import { verify } from "hono/jwt";
-
 /**
  * Top Food Delivery - Security & Shielding Layer
  * 
@@ -9,35 +7,14 @@ import { verify } from "hono/jwt";
  * 4. Error Sanitization & D1 / Stack Trace Leak Prevention
  */
 
-export async function verifyTokenSafely(token: string, secret: string): Promise<any | null> {
-  if (!token || typeof token !== "string") return null;
-  const cleanToken = token.replace(/^Bearer\s+/i, "").trim();
-  if (!cleanToken) return null;
-
-  try {
-    const decoded: any = await verify(cleanToken, secret, "HS256");
-    if (!decoded) return null;
-
-    // Validação de expiração da sessão
-    const now = Math.floor(Date.now() / 1000);
-    if (typeof decoded.exp === "number" && decoded.exp < now) {
-      return null; // Sessão expirada
-    }
-
-    return decoded;
-  } catch {
-    return null;
-  }
-}
-
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 }
 
-function hexToBytes(hex: string): Uint8Array {
-  const bytes = new Uint8Array(hex.length / 2);
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(new ArrayBuffer(hex.length / 2));
   for (let i = 0; i < bytes.length; i++) {
     bytes[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
   }
@@ -53,7 +30,7 @@ export async function hashPassword(password: string, saltHex?: string): Promise<
     throw new Error("Senha não pode ser vazia para geração de hash.");
   }
   const enc = new TextEncoder();
-  const saltBytes = saltHex ? hexToBytes(saltHex) : crypto.getRandomValues(new Uint8Array(16));
+  const saltBytes = saltHex ? hexToBytes(saltHex) : crypto.getRandomValues(new Uint8Array(new ArrayBuffer(16)));
 
   const keyMaterial = await crypto.subtle.importKey(
     "raw",
@@ -66,7 +43,7 @@ export async function hashPassword(password: string, saltHex?: string): Promise<
   const derivedBits = await crypto.subtle.deriveBits(
     {
       name: "PBKDF2",
-      salt: saltBytes as unknown as BufferSource,
+      salt: saltBytes,
       iterations: 100000,
       hash: "SHA-256",
     },
@@ -106,7 +83,7 @@ export async function verifyPassword(password: string, storedHashOrPlain: string
     const derivedBits = await crypto.subtle.deriveBits(
       {
         name: "PBKDF2",
-        salt: saltBytes as unknown as BufferSource,
+        salt: saltBytes,
         iterations: iterations,
         hash: "SHA-256",
       },

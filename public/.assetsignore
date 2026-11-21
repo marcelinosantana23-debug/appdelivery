@@ -1,0 +1,3 @@
+# Exclui artefatos do servidor Node.js do upload de Static Assets da Cloudflare Workers
+server.cjs
+server.cjs.map

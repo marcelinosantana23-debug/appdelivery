@@ -3,7 +3,7 @@ import { cors } from "hono/cors";
 import { streamSSE } from "hono/streaming";
 import { sign, verify } from "hono/jwt";
 import { Database } from "./db";
-import { orderEvents } from "./events";
+import { subscribeOrderEvents, ALL_TENANTS_ROOM } from "./events";
 import { sendNewOrderPushNotification } from "./services/fcm";
 import { SW_SCRIPT_CONTENT, MANIFEST_JSON_CONTENT, ASSET_LINKS_CONTENT } from "./pwaAssets";
 import {
@@ -13,18 +13,39 @@ import {
   getGeminiClient,
   type MenuFileInput,
 } from "./geminiMenu";
-import type { Env, OrderStatus, TenantStatus, OrderItem, User, Order } from "./types";
+import type { Env, Order, OrderStatus, TenantStatus, OrderItem, User } from "./types";
 import { isAllowedOrigin, sanitizeErrorMessage } from "./security";
 
 export const api = new Hono<{ Bindings: Env; Variables: { user?: User } }>();
 
-// Helper para obter a chave JWT_SECRET configurada no Cloudflare Workers ou ambiente
+let ephemeralJwtSecret: string | null = null;
+
+// Helper para obter a chave JWT_SECRET configurada no Cloudflare Workers Secrets ou ambiente
 export function getJwtSecret(c: any): string {
-  return (
+  const configured =
     c?.env?.JWT_SECRET ||
-    (typeof process !== "undefined" && process.env?.JWT_SECRET) ||
-    "topfood-jwt-secret-cloudflare-production-2026"
-  );
+    (typeof process !== "undefined" ? process.env?.JWT_SECRET : undefined);
+  if (configured && String(configured).trim()) {
+    return String(configured).trim();
+  }
+  if (!ephemeralJwtSecret) {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    ephemeralJwtSecret = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return ephemeralJwtSecret;
+}
+
+async function resolveUserFromToken(c: any, db: Database, token: string): Promise<User | null> {
+  if (!token) return null;
+  const decoded = await verifyTokenSafely(token, getJwtSecret(c));
+  const userId = decoded?.userId || decoded?.sub;
+  if (!userId) return null;
+  const user = await db.getUserById(userId);
+  if (!user || user.status !== "active") return null;
+  if (user.updatedAt && (!decoded.userUpdatedAt || decoded.userUpdatedAt < user.updatedAt)) {
+    return null;
+  }
+  return user;
 }
 
 // Helper para gerar token JWT assinado criptograficamente com expiração definida
@@ -180,7 +201,14 @@ api.use("/api/merchant/*", requireMerchantMiddleware);
 
 // Helper para instanciar a camada de banco de dados diretamente com o objeto env da requisição Cloudflare Workers
 function getDb(c: any): Database {
-  return new Database(c.env);
+  const db = new Database(c.env);
+  try {
+    // Permite que tarefas secundárias terminem após a resposta no Cloudflare Workers
+    db.setExecutionContext(c.executionCtx);
+  } catch {
+    // Node/dev: não há executionCtx
+  }
+  return db;
 }
 
 // Mapeamento de status amigáveis para pedidos (Português <-> Inglês)
@@ -876,7 +904,6 @@ const handleGerarFotoIa = async (c: any) => {
     }
     const catName = (category || "").trim();
     const desc = (description || "").trim();
-    const db = new Database(c.env);
 
     // Prioridade da chave da API do Gemini:
     // 1. Chave enviada no corpo da requisição (body.apiKey ou body.geminiApiKey)
@@ -884,6 +911,7 @@ const handleGerarFotoIa = async (c: any) => {
     // 3. Chave global da plataforma salva no banco (platformSettings.geminiApiKey)
     // 4. Variável de ambiente c.env.GEMINI_API_KEY (Cloudflare)
     // 5. process.env.GEMINI_API_KEY (Node/Dev)
+    const db = getDb(c);
     const platformSettings = await db.getPlatformSettings();
     const apiKey =
       (typeof bodyApiKey === "string" && bodyApiKey.trim()) ||
@@ -1742,7 +1770,7 @@ const handlePedidosLoja = async (c: any) => {
       const token = authHeader.replace(/^Bearer\s+/i, "").trim();
       if (token) {
         try {
-          const user = await db.getUserByToken(token);
+          const user = await resolveUserFromToken(c, db, token);
           if (user?.tenantId) {
             targetTenantId = user.tenantId;
           }
@@ -1911,25 +1939,7 @@ const handleStatusUpdate = async (c: any) => {
       return c.json({ success: false, error: "Pedido não encontrado para atualização." }, 404);
     }
 
-    // Persiste também no Cloudflare KV para sincronização instantânea com clientes 4G/5G
-    const kv = (c.env?.KV || c.env?.STORE_KV);
-    if (kv) {
-      try {
-        const cleanId = pedidoId.replace(/^#/, "");
-        await kv.put(`order:${atualizado.id}`, JSON.stringify(atualizado));
-        await kv.put(`order:${cleanId}`, JSON.stringify(atualizado));
-        await kv.put(`order_status:${cleanId}`, JSON.stringify({
-          orderId: atualizado.id,
-          status: standardStatus,
-          updatedAt: Date.now(),
-        }));
-        if (atualizado.tenantId) {
-          await kv.put(`tenant_orders_version:${atualizado.tenantId}`, Date.now().toString());
-        }
-      } catch (kvErr) {
-        console.warn("KV sync in status update warning:", kvErr);
-      }
-    }
+    // (KV já é atualizado em segundo plano dentro de db.updateOrderStatus)
 
     return c.json({
       success: true,
@@ -3292,7 +3302,7 @@ api.get("/tenants/:slugOrId/orders/stream", async (c) => {
     }
 
     // Escuta em tempo real orientada a eventos - ZERO polling no Cloudflare D1
-    const unsubscribe = orderEvents.subscribe(async (payload) => {
+    const unsubscribe = await subscribeOrderEvents(c.env, tenant.id, async (payload) => {
       const belongsToTenant =
         payload.order?.tenantId === tenant.id ||
         payload.order?.tenantId === tenant.slug ||
@@ -3361,7 +3371,7 @@ api.get("/orders/stream", async (c) => {
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
   if (token) {
     try {
-      const user = await db.getUserByToken(token);
+      const user = await resolveUserFromToken(c, db, token);
       if (user && ["super_admin", "superadmin", "SUPER_ADMIN"].includes(user.role)) {
         isSuperAdmin = true;
       } else if (user && user.tenantId && !targetTenant) {
@@ -3399,7 +3409,7 @@ api.get("/orders/stream", async (c) => {
       console.warn("SSE initial orders error:", e);
     }
 
-    const unsubscribe = orderEvents.subscribe(async (payload) => {
+    const unsubscribe = await subscribeOrderEvents(c.env, effectiveTenantId || (isSuperAdmin ? ALL_TENANTS_ROOM : ""), async (payload) => {
       // Sem tenant e sem super admin, nunca propaga eventos
       if (!effectiveTenantId && !isSuperAdmin) {
         return;
@@ -3617,7 +3627,7 @@ api.get("/orders", async (c) => {
     const token = authHeader.replace(/^Bearer\s+/i, "").trim();
     if (token) {
       try {
-        const user = await db.getUserByToken(token);
+        const user = await resolveUserFromToken(c, db, token);
         if (user && ["super_admin", "superadmin", "SUPER_ADMIN"].includes(user.role)) {
           const orders = await db.getAllOrders();
           const safeOrders = Array.isArray(orders) ? orders : [];
@@ -3807,10 +3817,12 @@ api.get("/orders/:orderId/stream", async (c) => {
   const cleanId = rawId.replace(/^#/, "");
 
   return streamSSE(c, async (stream) => {
-    // 1. Envia estado inicial imediato
+    // 1. Envia estado inicial imediato (e descobre a sala/loja do pedido para assinar o hub)
+    let STREAM_ROOM = ALL_TENANTS_ROOM;
     try {
       const initialOrder = await db.getOrderById(rawId);
       if (initialOrder) {
+        if (initialOrder.tenantId) STREAM_ROOM = initialOrder.tenantId;
         await stream.writeSSE({
           event: "status_update",
           data: JSON.stringify({
@@ -3826,7 +3838,7 @@ api.get("/orders/:orderId/stream", async (c) => {
     }
 
     // 2. Inscreve no barramento de eventos (acionado quando o lojista altera o status no admin)
-    const unsubscribe = orderEvents.subscribe(async (payload) => {
+    const unsubscribe = await subscribeOrderEvents(c.env, STREAM_ROOM, async (payload) => {
       const pClean = payload.orderId.replace(/^#/, "");
       if (pClean === cleanId || payload.order.id === rawId || payload.order.id === `#${cleanId}`) {
         try {
@@ -3867,9 +3879,11 @@ api.get("/tenants/:slugOrId/orders/:orderId/stream", async (c) => {
   const cleanId = rawId.replace(/^#/, "");
 
   return streamSSE(c, async (stream) => {
+    let STREAM_ROOM = ALL_TENANTS_ROOM;
     try {
       const initialOrder = await db.getOrderById(rawId);
       if (initialOrder) {
+        if (initialOrder.tenantId) STREAM_ROOM = initialOrder.tenantId;
         await stream.writeSSE({
           event: "status_update",
           data: JSON.stringify({
@@ -3884,7 +3898,7 @@ api.get("/tenants/:slugOrId/orders/:orderId/stream", async (c) => {
       console.warn("SSE tenant initial order fetch error:", e);
     }
 
-    const unsubscribe = orderEvents.subscribe(async (payload) => {
+    const unsubscribe = await subscribeOrderEvents(c.env, STREAM_ROOM, async (payload) => {
       const pClean = payload.orderId.replace(/^#/, "");
       if (pClean === cleanId || payload.order.id === rawId || payload.order.id === `#${cleanId}`) {
         try {
@@ -4473,7 +4487,7 @@ api.get("/api/merchant/financial-report", async (c) => {
       return c.json({ success: false, error: "Nenhuma loja vinculada." }, 400);
     }
     const db = getDb(c);
-    const report = await db.getTenantFinancialReport(tenantId);
+    const report = await db.getFinancialReport(tenantId, {});
     return c.json({ success: true, ...report }, 200);
   } catch (err: any) {
     return c.json({ success: false, error: sanitizeErrorMessage(err) }, 500);
@@ -4488,7 +4502,7 @@ api.get("/api/merchant/customers", async (c) => {
       return c.json({ success: false, error: "Nenhuma loja vinculada." }, 400);
     }
     const db = getDb(c);
-    const customers = await db.getTenantCustomers(tenantId);
+    const customers = await db.getCustomersByTenant(tenantId);
     return c.json({ success: true, customers }, 200);
   } catch (err: any) {
     return c.json({ success: false, error: sanitizeErrorMessage(err) }, 500);

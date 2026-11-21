@@ -42,19 +42,19 @@ export interface Product {
   id: string;
   tenantId?: string;
   name: string;
-  description?: string;
+  description: string;
   price: number;
-  image?: string;
-  category?: string;
-  available?: boolean;
-  options?: ProductOption[];
+  image: string;
+  category: string;
+  available: boolean;
+  popular?: boolean;
+  options: ProductOption[];
   addonGroupIds?: string[];
   addonGroups?: AddonGroup[];
   position?: number;
   ordem?: number;
   order?: number;
   createdAt?: number;
-  popular?: boolean;
 }
 
 export type UserRole = "super_admin" | "tenant_admin";
@@ -184,7 +184,7 @@ export interface CartItem {
 
 export type OrderItem = CartItem;
 
-export type OrderType = "delivery" | "pickup" | "dine_in" | "takeaway" | "mesa" | "retirada" | (string & {});
+export type OrderType = "delivery" | "pickup" | "dine_in";
 export type PaymentMethod = "pix" | "card" | "cash";
 export type CardType = "credit" | "debit";
 export type StandardOrderStatus =
@@ -210,6 +210,8 @@ export interface Order {
   tenantId?: string;
   items: CartItem[];
   orderType: OrderType;
+  /** Tipo canônico salvo/derivado do banco: 'delivery' | 'retirada' | 'mesa' */
+  tipo_pedido?: "delivery" | "retirada" | "mesa";
   tableNumber?: string;
   table_number?: string;
   mesa?: string;
@@ -321,6 +323,7 @@ export interface TopSellingProduct {
   description?: string;
   category?: string;
   available?: boolean;
+  popular?: boolean;
   options?: ProductOption[];
   addonGroupIds?: string[];
   tenantId: string;
@@ -331,13 +334,12 @@ export interface TopSellingProduct {
   tenantIsOpen?: boolean;
   tenantDeliveryFee?: number;
   tenantDeliveryTime?: string;
+  deliveryFee?: number;
+  deliveryTime?: string;
   location?: string;
   localidade?: string;
   totalSold: number;
   rank?: number;
-  popular?: boolean;
-  deliveryFee?: number;
-  deliveryTime?: string;
 }
 
 export interface FeaturedStoreRanked extends Tenant {

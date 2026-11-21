@@ -70,8 +70,8 @@ import {
   fetchMarketplaceCatalogApi,
   fetchAllActiveStoriesApi,
   activateTenantSubscriptionApi,
-  cancelTenantSubscriptionApi,
   confirmTenantPaymentApi,
+  cancelTenantSubscriptionApi,
   updateTenantMonthlyFeeApi,
   fetchLocalitiesApi,
 } from "@/services/api";
@@ -781,15 +781,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const loc = locationOverride !== undefined ? locationOverride : selectedLocality;
         const res = await fetchFeaturedStoresRankedApi(loc);
         if (res.success && res.stores) {
-          const stores = res.stores;
+          const nextStores = res.stores;
           setFeaturedStoresRanked((prev) => {
-            if (haveStoresRankedChanged(prev, stores)) {
-              saveCachedFeaturedStores(stores);
-              return stores;
+            if (haveStoresRankedChanged(prev, nextStores)) {
+              saveCachedFeaturedStores(nextStores);
+              return nextStores;
             }
             return prev;
           });
-          saveCachedFeaturedStores(stores);
+          saveCachedFeaturedStores(nextStores);
         }
       } catch {
         // ignore
@@ -804,18 +804,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const loc = locationOverride !== undefined ? locationOverride : selectedLocality;
         const res = await fetchTopSellingProductsApi(10, 30, loc);
         if (res.success && res.products) {
-          const products = res.products;
+          const nextProducts = res.products;
           setTopSellingProducts((prev) => {
             const changed =
-              prev.length !== products.length ||
-              prev.some((p, i) => p.id !== products[i]?.id);
+              prev.length !== nextProducts.length ||
+              prev.some((p, i) => p.id !== nextProducts[i]?.id);
             if (changed) {
-              saveCachedTopProducts(products);
-              return products;
+              saveCachedTopProducts(nextProducts);
+              return nextProducts;
             }
             return prev;
           });
-          saveCachedTopProducts(products);
+          saveCachedTopProducts(nextProducts);
         }
       } catch {
         // ignore
@@ -881,30 +881,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
 
         if (fRes.success && fRes.stores) {
-          const fStores = fRes.stores;
+          const nextFeatured = fRes.stores;
           setFeaturedStoresRanked((prev) => {
-            if (haveStoresRankedChanged(prev, fStores)) {
-              if (isAllLoc) saveCachedFeaturedStores(fStores);
-              return fStores;
+            if (haveStoresRankedChanged(prev, nextFeatured)) {
+              if (isAllLoc) saveCachedFeaturedStores(nextFeatured);
+              return nextFeatured;
             }
             return prev;
           });
-          if (isAllLoc) saveCachedFeaturedStores(fStores);
+          if (isAllLoc) saveCachedFeaturedStores(nextFeatured);
         }
 
         if (pRes.success && pRes.products) {
-          const pProducts = pRes.products;
+          const nextTopProducts = pRes.products;
           setTopSellingProducts((prev) => {
             const changed =
-              prev.length !== pProducts.length ||
-              prev.some((p, i) => p.id !== pProducts[i]?.id);
+              prev.length !== nextTopProducts.length ||
+              prev.some((p, i) => p.id !== nextTopProducts[i]?.id);
             if (changed) {
-              if (isAllLoc) saveCachedTopProducts(pProducts);
-              return pProducts;
+              if (isAllLoc) saveCachedTopProducts(nextTopProducts);
+              return nextTopProducts;
             }
             return prev;
           });
-          if (isAllLoc) saveCachedTopProducts(pProducts);
+          if (isAllLoc) saveCachedTopProducts(nextTopProducts);
         }
 
         if (cRes.success && Array.isArray(cRes.products) && cRes.products.length > 0) {
@@ -1296,7 +1296,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 (t.slug === "central-dos-lanches" && p.tenantId === "tenant-central-dos-lanches")
             );
             if (staticSeedProducts.length > 0) {
-              loadedProducts = staticSeedProducts;
+              loadedProducts = staticSeedProducts.map((p) => ({
+                ...p,
+                description: p.description || "",
+                image: p.image || "",
+                category: p.category || "lanches",
+                available: p.available ?? true,
+                options: p.options || [],
+              }));
               productFetchSucceeded = true;
             }
           }
@@ -1355,7 +1362,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             const storeCfg = tenantToStoreConfig(staticSeedTenant);
             setConfig(storeCfg);
             applyThemeColors(storeCfg);
-            const staticProds = extraProducts.filter((p) => p.tenantId === staticSeedTenant.id);
+            const staticProds: Product[] = extraProducts
+              .filter((p) => p.tenantId === staticSeedTenant.id)
+              .map((p) => ({
+                ...p,
+                description: p.description || "",
+                image: p.image || "",
+                category: p.category || "lanches",
+                available: p.available ?? true,
+                options: p.options || [],
+              }));
             const staticAddons = extraAddonGroups.filter((g) => g.tenantId === staticSeedTenant.id);
             if (staticProds.length > 0) {
               setProducts(staticProds);

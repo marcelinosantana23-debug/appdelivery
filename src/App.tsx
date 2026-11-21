@@ -85,6 +85,8 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
   const [trackedOrder, setTrackedOrder] = useState<Order | null>(() => {
     const active = getActiveOrderData();
     if (active && active.orderId) {
+      const ts = active.timestamp || Date.now();
+      const status = active.status || "received";
       return {
         id: active.orderId,
         customerName: "Cliente",
@@ -93,11 +95,11 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
         subtotal: active.total || 0,
         deliveryFee: 0,
         total: active.total || 0,
-        status: active.status || "received",
+        status,
         orderType: active.orderType || "delivery",
         paymentMethod: "pix",
-        statusHistory: [{ status: active.status || "received", timestamp: active.timestamp || Date.now() }],
-        createdAt: active.timestamp || Date.now(),
+        createdAt: ts,
+        statusHistory: [{ status, timestamp: ts }],
       };
     }
     return null;

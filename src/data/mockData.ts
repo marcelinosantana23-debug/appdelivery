@@ -12,7 +12,14 @@ export const categories: Category[] = [
   { id: "sobremesas", name: "Sobremesas", icon: "🍰" },
 ];
 
-export const mockProducts: Product[] = extraProducts.filter(
-  (p) => p.tenantId === "tenant-central-dos-lanches"
-);
+export const mockProducts: Product[] = extraProducts
+  .filter((p) => p.tenantId === "tenant-central-dos-lanches")
+  .map((p) => ({
+    ...p,
+    description: p.description || "",
+    image: p.image || "",
+    category: p.category || "lanches",
+    available: p.available ?? true,
+    options: p.options || [],
+  }));
 
