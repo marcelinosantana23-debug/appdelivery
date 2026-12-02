@@ -3,6 +3,7 @@ import { ArrowLeft, CheckCircle2, Clock, Bike, Package, ChefHat, XCircle, Home, 
 import type { Order, OrderStatus } from "@/types";
 import { formatPrice, formatTableDisplay, formatTableNumberOnly, getOrderKind } from "@/utils/order";
 import { useStore } from "@/context/StoreContext";
+import { useOrder } from "@/context/OrderContext";
 import { fetchOrderDetailsApi } from "@/services/api";
 import { updateActiveOrderStatus, toStandardStatus, toLegacyStatus, getStatusStepIndex } from "@/utils/orderStorage";
 import { GlobalReloadButton } from "@/components/common/GlobalReloadButton";
@@ -16,6 +17,7 @@ interface OrderTrackingProps {
 
 export function OrderTracking({ order: initialOrder, onBack, onHome }: OrderTrackingProps) {
   const { config } = useStore();
+  const { syncOrderStatus } = useOrder();
   const [order, setOrder] = useState<Order>(initialOrder);
   const [lastCheckTime, setLastCheckTime] = useState<string>(() => {
     return new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
@@ -120,7 +122,8 @@ export function OrderTracking({ order: initialOrder, onBack, onHome }: OrderTrac
     prevStatusRef.current = stdNew;
     statusRef.current = stdNew;
     updateActiveOrderStatus(stdNew as OrderStatus);
-  }, []);
+    syncOrderStatus(stdNew as OrderStatus, updatedOrder || undefined);
+  }, [syncOrderStatus]);
 
   const refreshTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 

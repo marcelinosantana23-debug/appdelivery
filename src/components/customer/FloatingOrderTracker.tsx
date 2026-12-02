@@ -18,11 +18,10 @@ import {
 import type { Order, OrderStatus } from "@/types";
 import { fetchOrderDetailsApi } from "@/services/api";
 import { useStore } from "@/context/StoreContext";
+import { useOrder } from "@/context/OrderContext";
 import { formatPrice, getOrderKind } from "@/utils/order";
 import {
   getActiveOrderData,
-  updateActiveOrderStatus,
-  clearActiveOrder,
   normalizeOrderStatus,
 } from "@/utils/orderStorage";
 import { playOrderStatusUpdateChime } from "@/utils/audio";
@@ -36,14 +35,23 @@ export function FloatingOrderTracker({
   currentTenantSlug,
   hasFloatingCart = false,
 }: FloatingOrderTrackerProps) {
-  const { config, orders } = useStore();
-  const [orderId, setOrderId] = useState<string | null>(null);
-  const [order, setOrder] = useState<Order | null>(null);
-  const [status, setStatus] = useState<OrderStatus>("received");
-  const [isPickup, setIsPickup] = useState(false);
-  const [isDismissed, setIsDismissed] = useState(false);
+  const { config, orders, tenants } = useStore();
+  const {
+    orderId,
+    activeOrderData,
+    orderStatus: status,
+    activeOrder: order,
+    isDismissed,
+    setOrderId,
+    setActiveOrder: setOrder,
+    syncOrderStatus,
+    clearOrder,
+    recoverOrderState,
+    setIsDismissed,
+  } = useOrder();
+  const [isPickup, setIsPickup] = useState(() => activeOrderData?.orderType === "pickup");
   const [isExpanded, setIsExpanded] = useState(false);
-  const [isCompletedCelebration, setIsCompletedCelebration] = useState(false);
+  const [isCompletedCelebration, setIsCompletedCelebration] = useState(() => status === "done");
   const [lastCheckTime, setLastCheckTime] = useState<string>(() => {
     return new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
   });
@@ -55,11 +63,31 @@ export function FloatingOrderTracker({
   const statusRef = useRef<OrderStatus>(status);
   statusRef.current = status;
 
+  const effectiveTenantSlug = activeOrderData?.tenantSlug || currentTenantSlug || config.slug;
+
+  const orderStoreConfig = useMemo(() => {
+    if (effectiveTenantSlug && tenants && tenants.length > 0) {
+      const found = tenants.find(
+        (t) => t.slug === effectiveTenantSlug || t.id === effectiveTenantSlug
+      );
+      if (found) {
+        return {
+          ...config,
+          name: found.name || config.name,
+          slug: found.slug || config.slug,
+          whatsapp: found.whatsapp || config.whatsapp,
+        };
+      }
+    }
+    return config;
+  }, [effectiveTenantSlug, tenants, config]);
+
   // Tipo do pedido lido do banco ('delivery' | 'retirada' | 'mesa'); antes de carregar, usa o tipo salvo localmente
   const orderKind = useMemo(() => {
-    if (!order && isPickup) return "retirada" as const;
+    if (!order && (isPickup || activeOrderData?.orderType === "pickup")) return "retirada" as const;
+    if (!order && activeOrderData?.orderType === "dine_in") return "mesa" as const;
     return getOrderKind(order);
-  }, [order, isPickup]);
+  }, [order, isPickup, activeOrderData?.orderType]);
   const isDineIn = orderKind === "mesa";
   const isPickupOrder = orderKind === "retirada";
 
@@ -128,37 +156,31 @@ export function FloatingOrderTracker({
 
   // Link para WhatsApp da loja
   const storeWhatsAppUrl = useMemo(() => {
-    const phone = config.whatsapp ? config.whatsapp.replace(/\D/g, "") : "";
+    const phone = orderStoreConfig.whatsapp ? orderStoreConfig.whatsapp.replace(/\D/g, "") : "";
     if (!phone || !orderId) return null;
+    const storeDisplayName = activeOrderData?.storeName || orderStoreConfig.name;
     const msg = encodeURIComponent(
-      `Olá! Gostaria de acompanhar meu pedido #${orderId} na loja ${config.name}.`
+      `Olá! Gostaria de acompanhar meu pedido #${orderId} na loja ${storeDisplayName}.`
     );
     return `https://wa.me/55${phone}?text=${msg}`;
-  }, [config.whatsapp, config.name, orderId]);
+  }, [orderStoreConfig.whatsapp, orderStoreConfig.name, activeOrderData?.storeName, orderId]);
 
-  // Consulta o localStorage para verificar se existe um pedido ativo vinculado a esta loja
+  // Recupera o estado global / localStorage caso ainda não esteja sincronizado ao montar
   const checkActiveOrder = useCallback(() => {
-    const data = getActiveOrderData(currentTenantSlug);
+    const recoveredId = recoverOrderState();
+    const data = getActiveOrderData();
 
-    // Se não há dados, oculta totalmente (a não ser que esteja no meio da comemoração de entregue)
-    if (!data || !data.orderId) {
-      if (!isCompletedCelebration) {
-        setOrderId(null);
-        setOrder(null);
-      }
+    if (!recoveredId && !data?.orderId) {
       return;
     }
 
-    const norm = normalizeOrderStatus(data.status);
-    setOrderId(data.orderId);
-    setStatus(norm);
-    statusRef.current = norm;
-    setIsPickup(data.orderType === "pickup");
+    const norm = normalizeOrderStatus(data?.status || status);
+    setIsPickup(data?.orderType === "pickup");
 
     if (norm === "done") {
       setIsCompletedCelebration(true);
     }
-  }, [currentTenantSlug, isCompletedCelebration]);
+  }, [recoverOrderState, status]);
 
   // Aplica a alteração de status recebida em tempo real da cozinha/admin para este cliente individual
   const applyStatusUpdate = useCallback(
@@ -175,9 +197,11 @@ export function FloatingOrderTracker({
       }
 
       statusRef.current = normStatus;
-      setStatus(normStatus);
       const now = new Date();
       setLastCheckTime(now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }));
+
+      // Atualiza o estado global no OrderContext e no localStorage individual daquele cliente
+      syncOrderStatus(normStatus, updatedOrder);
 
       // Se o status alterou de fato:
       if (normStatus !== prevStatus) {
@@ -186,31 +210,22 @@ export function FloatingOrderTracker({
           playOrderStatusUpdateChime(normStatus);
         }
 
-        // Atualiza o estado no localStorage individual daquele cliente
-        updateActiveOrderStatus(normStatus);
-
         // Se o status for entregue/concluído
         if (normStatus === "done") {
           setIsCompletedCelebration(true);
           // Mantém "Entregue" visível por 5 segundos antes de remover a barra e o ID do localStorage
           setTimeout(() => {
-            clearActiveOrder();
-            setOrderId(null);
-            setOrder(null);
+            clearOrder();
             setIsCompletedCelebration(false);
           }, 5000);
         } else if (normStatus === "cancelled") {
           setTimeout(() => {
-            clearActiveOrder();
-            setOrderId(null);
-            setOrder(null);
+            clearOrder();
           }, 3500);
         }
-      } else {
-        updateActiveOrderStatus(normStatus);
       }
     },
-    []
+    [clearOrder, setOrder, syncOrderStatus]
   );
 
   // Sincroniza pedido em tempo real com o array de pedidos do StoreContext caso já esteja na memória
@@ -232,7 +247,7 @@ export function FloatingOrderTracker({
     let isMounted = true;
     const cleanId = orderId.replace(/^#/, "");
 
-    fetchOrderDetailsApi(cleanId, currentTenantSlug)
+    fetchOrderDetailsApi(cleanId, effectiveTenantSlug)
       .then((res) => {
         if (!isMounted || !res.success || !res.order) return;
         const norm = normalizeOrderStatus(res.order.status);
@@ -245,13 +260,11 @@ export function FloatingOrderTracker({
 
         if (norm === "done") {
           setIsCompletedCelebration(true);
-          setStatus("done");
+          syncOrderStatus("done", res.order);
           statusRef.current = "done";
           setTimeout(() => {
             if (isMounted) {
-              clearActiveOrder();
-              setOrderId(null);
-              setOrder(null);
+              clearOrder();
               setIsCompletedCelebration(false);
             }
           }, 5000);
@@ -259,22 +272,19 @@ export function FloatingOrderTracker({
         }
 
         if (norm === "cancelled") {
-          clearActiveOrder();
-          setOrderId(null);
-          setOrder(null);
+          clearOrder();
           return;
         }
 
-        setStatus(norm);
         statusRef.current = norm;
-        updateActiveOrderStatus(norm);
+        syncOrderStatus(norm, res.order);
       })
       .catch(() => {});
 
     return () => {
       isMounted = false;
     };
-  }, [orderId, currentTenantSlug]);
+  }, [orderId, effectiveTenantSlug, setOrder, syncOrderStatus, clearOrder]);
 
   // Busca manual no banco de dados ao clicar no botão "Atualizar Status" (spinner)
   // Filtrado estritamente pelo ID do pedido ativo daquele cliente específico
@@ -283,8 +293,8 @@ export function FloatingOrderTracker({
       if (e) e.stopPropagation();
 
       // Consulta estritamente pelo ID do pedido ativo daquele cliente específico
-      const activeData = getActiveOrderData(currentTenantSlug);
-      const activeId = activeData?.orderId || orderId;
+      const activeData = getActiveOrderData();
+      const activeId = orderId || activeData?.orderId;
 
       if (!activeId || isRefreshing) return;
       setIsRefreshing(true);
@@ -293,7 +303,7 @@ export function FloatingOrderTracker({
       const cleanId = String(activeId).trim().replace(/^#/, "");
 
       try {
-        const res = await fetchOrderDetailsApi(cleanId, currentTenantSlug);
+        const res = await fetchOrderDetailsApi(cleanId, effectiveTenantSlug);
         const now = new Date();
         setLastCheckTime(now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }));
 
@@ -311,7 +321,7 @@ export function FloatingOrderTracker({
         setIsRefreshing(false);
       }
     },
-    [orderId, currentTenantSlug, applyStatusUpdate, isRefreshing]
+    [orderId, effectiveTenantSlug, applyStatusUpdate, isRefreshing]
   );
 
   // Inicialização e listeners de eventos do localStorage e StoreContext
@@ -331,8 +341,6 @@ export function FloatingOrderTracker({
     };
 
     const handleOrderCleared = () => {
-      setOrderId(null);
-      setOrder(null);
       setIsDismissed(true);
       setIsCompletedCelebration(false);
     };
@@ -349,7 +357,13 @@ export function FloatingOrderTracker({
       }
 
       if (detail.orderId && !orderId) {
-        setOrderId(detail.orderId);
+        setOrderId(detail.orderId, {
+          tenantSlug: detail.orderData?.tenantSlug || effectiveTenantSlug,
+          storeName: detail.orderData?.storeName,
+          total: detail.orderData?.total,
+          status: detail.status,
+          orderType: detail.orderData?.orderType,
+        });
       }
 
       if (detail.status) {
@@ -370,7 +384,7 @@ export function FloatingOrderTracker({
       window.removeEventListener("topfood-active-order-cleared", handleOrderCleared);
       window.removeEventListener("topfood-active-order-updated", handleActiveOrderUpdate);
     };
-  }, [checkActiveOrder, applyStatusUpdate, orderId]);
+  }, [checkActiveOrder, applyStatusUpdate, orderId, setOrderId, setIsDismissed, effectiveTenantSlug]);
 
   // Conexão de Eventos em Tempo Real (SSE Stream da Cozinha + BroadcastChannel entre abas)
   useEffect(() => {
@@ -400,7 +414,7 @@ export function FloatingOrderTracker({
       eventSource.onmessage = handleEventMessage;
       // Reconexão automática do EventSource + resincronização imediata do status
       eventSource.onerror = () => {
-        fetchOrderDetailsApi(cleanId, currentTenantSlug)
+        fetchOrderDetailsApi(cleanId, effectiveTenantSlug)
           .then((res) => {
             if (res.success && res.order?.status) applyStatusUpdate(res.order.status, res.order);
           })
@@ -426,8 +440,6 @@ export function FloatingOrderTracker({
             }
           } else if (data && data.type === "ACTIVE_ORDER_CLEARED") {
             if (!isCompletedCelebration) {
-              setOrderId(null);
-              setOrder(null);
               setIsDismissed(true);
             }
           }
@@ -440,7 +452,7 @@ export function FloatingOrderTracker({
     // 3. Sincronização ao focar ou retornar para a aba
     const handleFocusSync = () => {
       if (document.visibilityState === "visible") {
-        fetchOrderDetailsApi(cleanId, currentTenantSlug)
+        fetchOrderDetailsApi(cleanId, effectiveTenantSlug)
           .then((res) => {
             if (res.success && res.order?.status) {
               applyStatusUpdate(res.order.status, res.order);
@@ -463,7 +475,7 @@ export function FloatingOrderTracker({
       window.removeEventListener("focus", handleFocusSync);
       document.removeEventListener("visibilitychange", handleFocusSync);
     };
-  }, [orderId, isDismissed, isCompletedCelebration, applyStatusUpdate, currentTenantSlug]);
+  }, [orderId, isDismissed, isCompletedCelebration, applyStatusUpdate, effectiveTenantSlug, setIsDismissed]);
 
   // Informações de status contextual
   const getStatusDetails = () => {
@@ -658,9 +670,9 @@ export function FloatingOrderTracker({
                   <span className="hidden sm:inline">{isRefreshing ? "Atualizando..." : "Atualizar Status"}</span>
                   <span className="sm:hidden">{isRefreshing ? "..." : "Atualizar"}</span>
                 </button>
-                {order?.total ? (
+                {(order?.total || activeOrderData?.total) ? (
                   <span className="hidden sm:inline-block text-xs font-bold text-gray-800 dark:text-gray-100 bg-gray-100 dark:bg-slate-800 px-2.5 py-1 rounded-lg">
-                    {formatPrice(order.total, config)}
+                    {formatPrice(order?.total ?? activeOrderData?.total ?? 0, orderStoreConfig)}
                   </span>
                 ) : null}
 

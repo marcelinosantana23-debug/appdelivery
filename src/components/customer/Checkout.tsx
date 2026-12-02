@@ -26,6 +26,7 @@ import {
   UtensilsCrossed,
 } from "lucide-react";
 import { useStore } from "@/context/StoreContext";
+import { useOrder } from "@/context/OrderContext";
 import { GlobalReloadButton } from "@/components/common/GlobalReloadButton";
 import { formatPrice, generateOrderId, generateIdempotencyKey, getMerchantSupportWhatsAppUrl, formatTableDisplay, formatTableNumberOnly } from "@/utils/order";
 import { broadcastNewOrder } from "@/utils/ordersChannel";
@@ -54,6 +55,7 @@ function formatPhone(value: string): string {
 
 export function Checkout({ onClose, onOrderPlaced }: CheckoutProps) {
   const { cart, cartSubtotal, clearCart, addOrder, isStoreOpen, isStoreActive, config, showToast } = useStore();
+  const { setOrderId } = useOrder();
 
   const [orderType, setOrderType] = useState<OrderType>("delivery");
   const [tableNumber, setTableNumber] = useState("");
@@ -373,7 +375,14 @@ export function Checkout({ onClose, onOrderPlaced }: CheckoutProps) {
         showToast("Seu pedido já foi localizado e confirmado no sistema!", "success", 4000);
       }
 
-      // 3. Salva o ID do pedido no localStorage do navegador para rastreamento
+      // 3. Salva o ID do pedido no OrderContext global e no localStorage para rastreamento contínuo
+      setOrderId(finalOrder.id, {
+        tenantSlug: config.slug,
+        storeName: config.name,
+        total: finalOrder.total,
+        status: finalOrder.status,
+        orderType: finalOrder.orderType,
+      });
       saveActiveOrder(finalOrder.id, config.slug, {
         storeName: config.name,
         total: finalOrder.total,

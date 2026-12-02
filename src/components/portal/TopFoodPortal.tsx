@@ -21,6 +21,8 @@ import type { EstablishmentCategory, Tenant, TopSellingProduct, Product } from "
 import { Store, SearchX, Search, X, ChevronLeft, ChevronRight, Flame, ShoppingBag, ArrowRight, UtensilsCrossed } from "lucide-react";
 import { PWAInstallButton } from "@/components/common/PWAInstallButton";
 import { PullToRefresh } from "@/components/common/PullToRefresh";
+import { FloatingOrderTracker } from "@/components/customer/FloatingOrderTracker";
+import { useOrder } from "@/context/OrderContext";
 import { getSafeDisplayName, getSafeSlug, isImageLogoUrl, formatCurrency } from "@/utils/storeFormat";
 
 interface TopFoodPortalProps {
@@ -56,6 +58,7 @@ export function TopFoodPortal({
   } = useStore();
   const [selectedCategory, setSelectedCategory] = useState<string>("todos");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const { orderId, isDismissed } = useOrder();
 
   const handlePortalPullRefresh = async () => {
     await Promise.all([
@@ -1041,7 +1044,11 @@ export function TopFoodPortal({
       </main>
 
       {/* Rodapé Institucional do Portal Top Food */}
-      <footer className="mt-auto border-t border-gray-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 py-8 text-xs text-gray-500 dark:text-gray-400 transition-colors">
+      <footer
+        className={`mt-auto border-t border-gray-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 py-8 text-xs text-gray-500 dark:text-gray-400 transition-colors ${
+          orderId && !isDismissed ? "pb-32 sm:pb-36" : ""
+        }`}
+      >
         <div className="mx-auto max-w-5xl px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
           <div className="flex items-center gap-2">
             <div className="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-[10px] font-black text-white">
@@ -1071,6 +1078,8 @@ export function TopFoodPortal({
           </div>
         </div>
       </footer>
+
+      <FloatingOrderTracker hasFloatingCart={false} />
       </div>
     </PullToRefresh>
   );

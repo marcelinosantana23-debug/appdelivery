@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { StoreProvider, useStore, applyThemeColors, applyPortalDefaultTheme } from "@/context/StoreContext";
+import { OrderProvider, useOrder } from "@/context/OrderContext";
 import { Header } from "@/components/customer/Header";
 import { CategoryNav } from "@/components/customer/CategoryNav";
 import { MenuList } from "@/components/customer/MenuList";
@@ -44,6 +45,7 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
     refreshCurrentStore,
     refreshActiveStories,
   } = useStore();
+  const { orderId, activeOrderData, orderStatus, recoverOrderState } = useOrder();
 
   const handleStorePullRefresh = useCallback(async () => {
     await Promise.all([refreshCurrentStore(), refreshActiveStories()]);
@@ -84,19 +86,20 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
   const [customerView, setCustomerView] = useState<"menu" | "checkout" | "tracking">(initialCust.view);
   const [trackedOrder, setTrackedOrder] = useState<Order | null>(() => {
     const active = getActiveOrderData();
-    if (active && active.orderId) {
-      const ts = active.timestamp || Date.now();
-      const status = active.status || "received";
+    const fallbackId = active?.orderId || orderId;
+    if (fallbackId) {
+      const ts = active?.timestamp || activeOrderData?.timestamp || Date.now();
+      const status = active?.status || orderStatus || "received";
       return {
-        id: active.orderId,
+        id: fallbackId,
         customerName: "Cliente",
         customerPhone: "",
         items: [],
-        subtotal: active.total || 0,
+        subtotal: active?.total || activeOrderData?.total || 0,
         deliveryFee: 0,
-        total: active.total || 0,
+        total: active?.total || activeOrderData?.total || 0,
         status,
-        orderType: active.orderType || "delivery",
+        orderType: active?.orderType || activeOrderData?.orderType || "delivery",
         paymentMethod: "pix",
         createdAt: ts,
         statusHistory: [{ status, timestamp: ts }],
@@ -104,6 +107,14 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
     }
     return null;
   });
+
+  // Recupera o ID do pedido no OrderContext sempre que mudar de tela dentro da loja
+  useEffect(() => {
+    recoverOrderState();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("topfood-screen-changed", { detail: { customerView } }));
+    }
+  }, [customerView, recoverOrderState]);
   const observerRef = useRef<IntersectionObserver | null>(null);
   const isManualScrollRef = useRef(false);
   const scrollTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -580,6 +591,13 @@ function AppContent() {
         }
       }
       setView(targetView);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("topfood-screen-changed", {
+            detail: { view: targetView, slug: targetSlug },
+          })
+        );
+      }
     },
     [currentTenant?.slug, config.slug, resetToPortalTheme]
   );
@@ -803,7 +821,9 @@ export default function App() {
   return (
     <ErrorBoundary fallbackTitle="Ocorreu um erro ao carregar o aplicativo">
       <StoreProvider>
-        <AppContent />
+        <OrderProvider>
+          <AppContent />
+        </OrderProvider>
       </StoreProvider>
     </ErrorBoundary>
   );
