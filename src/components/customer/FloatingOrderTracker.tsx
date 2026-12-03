@@ -113,6 +113,11 @@ interface ActiveOrderFooterItemProps {
   cachedOrder?: Order | null;
   currentTenantSlug?: string;
   isExpanded: boolean;
+  isRefreshing: boolean;
+  refreshSuccess: boolean;
+  refreshError?: string | null;
+  lastCheckedAt?: string;
+  onRefreshOrder: () => void;
   onToggleExpand: () => void;
   onSyncStatus: (rawStatus: OrderStatus | string, updatedOrder?: Order | null) => void;
   onRemoveOrder: () => void;
@@ -123,6 +128,11 @@ function ActiveOrderFooterItem({
   cachedOrder,
   currentTenantSlug,
   isExpanded,
+  isRefreshing,
+  refreshSuccess,
+  refreshError,
+  lastCheckedAt,
+  onRefreshOrder,
   onToggleExpand,
   onSyncStatus,
   onRemoveOrder,
@@ -139,12 +149,10 @@ function ActiveOrderFooterItem({
   const [isCompletedCelebration, setIsCompletedCelebration] = useState(
     () => status === "done"
   );
-  const [lastCheckTime, setLastCheckTime] = useState<string>(() => {
+  const [localCheckTime, setLocalCheckTime] = useState<string>(() => {
     return new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
   });
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [refreshSuccess, setRefreshSuccess] = useState(false);
-  const refreshTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const lastCheckTime = lastCheckedAt || localCheckTime;
   const removalTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   const statusRef = useRef<OrderStatus>(status);
@@ -164,7 +172,9 @@ function ActiveOrderFooterItem({
   const orderStoreConfig = useMemo(() => {
     if (effectiveTenantSlug && tenants && tenants.length > 0) {
       const found = tenants.find(
-        (t) => t.slug === effectiveTenantSlug || t.id === effectiveTenantSlug
+        (t) =>
+          t.slug?.toLowerCase() === effectiveTenantSlug.toLowerCase() ||
+          t.id?.toLowerCase() === effectiveTenantSlug.toLowerCase()
       );
       if (found) {
         return {
@@ -175,10 +185,12 @@ function ActiveOrderFooterItem({
         };
       }
     }
-    if (item.storeName) {
+    if (item.storeName || (effectiveTenantSlug && config.slug && effectiveTenantSlug !== config.slug)) {
       return {
         ...config,
-        name: item.storeName,
+        name: item.storeName || effectiveTenantSlug || "Loja",
+        slug: effectiveTenantSlug || config.slug,
+        whatsapp: effectiveTenantSlug === config.slug ? config.whatsapp : "",
       };
     }
     return config;
@@ -315,7 +327,7 @@ function ActiveOrderFooterItem({
 
       statusRef.current = normStatus;
       const now = new Date();
-      setLastCheckTime(now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }));
+      setLocalCheckTime(now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }));
 
       if (hasStatusChanged || needsOrderHydration) {
         onSyncStatusRef.current(normStatus, updatedOrder);
@@ -359,12 +371,16 @@ function ActiveOrderFooterItem({
     }
   }, [storeOrders, orderId, cleanId, applyStatusUpdate]);
 
-  // Carga pontual inicial no banco para este pedido específico (sem loops de dependência)
+  // Carga pontual inicial no banco para este pedido específico (com AbortController no cleanup)
   useEffect(() => {
     if (!cleanId) return;
     let isActive = true;
+    const controller = new AbortController();
 
-    fetchOrderDetailsApi(cleanId, effectiveTenantSlug)
+    fetchOrderDetailsApi(cleanId, effectiveTenantSlug, {
+      signal: controller.signal,
+      timeoutMs: 10000,
+    })
       .then((res) => {
         if (!isActive || !res.success || !res.order) return;
         const norm = normalizeOrderStatus(res.order.status);
@@ -384,45 +400,18 @@ function ActiveOrderFooterItem({
 
     return () => {
       isActive = false;
+      controller.abort();
     };
   }, [cleanId, effectiveTenantSlug, applyStatusUpdate, scheduleAutoRemoval]);
 
-  // Busca manual estritamente pelo ID deste pedido específico
+  // Dispara refresh individualizado deste orderId gerenciado pelo estado refreshingOrders[cleanId]
   const handleRefreshStatus = useCallback(
-    async (e?: React.MouseEvent) => {
+    (e?: React.MouseEvent) => {
       if (e) e.stopPropagation();
       if (!cleanId || isRefreshing) return;
-
-      setIsRefreshing(true);
-      setRefreshSuccess(false);
-
-      try {
-        const res = await fetchOrderDetailsApi(cleanId, effectiveTenantSlug);
-        if (!isMountedRef.current) return;
-        const now = new Date();
-        setLastCheckTime(now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }));
-
-        if (res.success && res.order) {
-          applyStatusUpdate(res.order.status, res.order);
-        }
-        setRefreshSuccess(true);
-        if (refreshTimerRef.current) {
-          clearTimeout(refreshTimerRef.current);
-        }
-        refreshTimerRef.current = setTimeout(() => {
-          if (isMountedRef.current) {
-            setRefreshSuccess(false);
-          }
-        }, 2500);
-      } catch (err) {
-        console.warn("Erro ao buscar status mais recente no banco:", err);
-      } finally {
-        if (isMountedRef.current) {
-          setIsRefreshing(false);
-        }
-      }
+      onRefreshOrder();
     },
-    [cleanId, effectiveTenantSlug, applyStatusUpdate, isRefreshing]
+    [cleanId, isRefreshing, onRefreshOrder]
   );
 
   // SSE em tempo real individualizado por ID do pedido + sincronização ao retornar foco
@@ -498,7 +487,6 @@ function ActiveOrderFooterItem({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
       if (removalTimerRef.current) clearTimeout(removalTimerRef.current);
     };
   }, []);
@@ -693,6 +681,11 @@ function ActiveOrderFooterItem({
                     • Atualizado
                   </span>
                 )}
+                {refreshError && (
+                  <span className="text-[10px] text-red-600 dark:text-red-400 font-semibold">
+                    • {refreshError}
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -702,13 +695,16 @@ function ActiveOrderFooterItem({
               type="button"
               onClick={handleRefreshStatus}
               disabled={isRefreshing}
-              title="Atualizar status deste pedido"
+              aria-busy={isRefreshing}
+              aria-label={`Atualizar status do pedido #${orderId} da loja ${storeDisplayName}`}
+              data-refresh-order-id={cleanId}
+              title={`Atualizar status do pedido #${orderId} (${storeDisplayName})`}
               className="flex h-7 w-7 sm:w-auto sm:px-2 items-center justify-center gap-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border border-amber-500/30 text-[11px] font-bold transition cursor-pointer disabled:opacity-60"
             >
               <RefreshCw
                 className={`h-3 w-3 ${isRefreshing ? "animate-spin text-amber-600" : ""}`}
               />
-              <span className="hidden sm:inline">Atualizar</span>
+              <span className="hidden sm:inline">{isRefreshing ? "..." : "Atualizar"}</span>
             </button>
 
             <button
@@ -811,6 +807,11 @@ function ActiveOrderFooterItem({
                     • Atualizado!
                   </span>
                 )}
+                {refreshError && (
+                  <span className="text-red-600 dark:text-red-400 font-semibold">
+                    • {refreshError}
+                  </span>
+                )}
               </p>
             </div>
           </div>
@@ -820,8 +821,11 @@ function ActiveOrderFooterItem({
               type="button"
               onClick={handleRefreshStatus}
               disabled={isRefreshing}
+              aria-busy={isRefreshing}
+              aria-label={`Atualizar status do pedido #${orderId} da loja ${storeDisplayName}`}
+              data-refresh-order-id={cleanId}
               className="flex h-8 items-center gap-1.5 px-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border border-amber-500/30 text-xs font-bold transition cursor-pointer shadow-2xs disabled:opacity-60 shrink-0"
-              title="Clique para buscar o status mais recente do pedido no banco D1"
+              title={`Buscar status atualizado do pedido #${orderId} (${storeDisplayName})`}
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin text-amber-600" : ""}`}
@@ -1034,6 +1038,132 @@ export function FloatingOrderTracker({
     toggleExpandOrder,
   } = useOrder();
 
+  // Estado individualizado estritamente por orderId (nunca compartilhado entre lojas/pedidos)
+  const [refreshingOrders, setRefreshingOrders] = useState<Record<string, boolean>>({});
+  const [refreshSuccessOrders, setRefreshSuccessOrders] = useState<Record<string, boolean>>({});
+  const [refreshErrorOrders, setRefreshErrorOrders] = useState<Record<string, string | null>>({});
+  const [lastCheckByOrder, setLastCheckByOrder] = useState<Record<string, string>>({});
+
+  const refreshingOrdersRef = useRef<Record<string, boolean>>({});
+  refreshingOrdersRef.current = refreshingOrders;
+
+  const abortControllersRef = useRef<Record<string, AbortController>>({});
+  const successTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const errorTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const trackerMountedRef = useRef(true);
+
+  useEffect(() => {
+    trackerMountedRef.current = true;
+    const controllersMap = abortControllersRef.current;
+    const successMap = successTimersRef.current;
+    const errorMap = errorTimersRef.current;
+    return () => {
+      trackerMountedRef.current = false;
+      Object.values(controllersMap).forEach((ctrl) => {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+      });
+      Object.values(successMap).forEach((t) => clearTimeout(t));
+      Object.values(errorMap).forEach((t) => clearTimeout(t));
+    };
+  }, []);
+
+  const handleRefreshOrder = useCallback(
+    async (targetOrderId: string, orderTenantSlug?: string) => {
+      const cleanId = normalizeCleanOrderId(targetOrderId);
+      if (!cleanId || refreshingOrdersRef.current[cleanId]) return;
+
+      // Cancela apenas eventual requisição anterior pendente deste mesmo orderId
+      if (abortControllersRef.current[cleanId]) {
+        try {
+          abortControllersRef.current[cleanId].abort();
+        } catch {
+          // ignore
+        }
+      }
+
+      const controller = new AbortController();
+      abortControllersRef.current[cleanId] = controller;
+
+      setRefreshingOrders((prev) => ({ ...prev, [cleanId]: true }));
+      setRefreshSuccessOrders((prev) => ({ ...prev, [cleanId]: false }));
+      setRefreshErrorOrders((prev) => ({ ...prev, [cleanId]: null }));
+
+      try {
+        const res = await fetchOrderDetailsApi(cleanId, orderTenantSlug, {
+          signal: controller.signal,
+          timeoutMs: 10000,
+        });
+
+        if (!trackerMountedRef.current) return;
+
+        const checkedAt = new Date().toLocaleTimeString("pt-BR", {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+        setLastCheckByOrder((prev) => ({ ...prev, [cleanId]: checkedAt }));
+
+        if (res.success && res.order) {
+          const returnedCleanId = normalizeCleanOrderId(res.order.id || cleanId);
+          if (returnedCleanId === cleanId) {
+            const normStatus = normalizeOrderStatus(res.order.status);
+            maybePlayAdvancementChime(cleanId, normStatus);
+
+            if (normStatus === "cancelled") {
+              removeOrder(targetOrderId);
+            } else {
+              syncOrderStatus(normStatus, res.order, targetOrderId);
+              setRefreshSuccessOrders((prev) => ({ ...prev, [cleanId]: true }));
+              if (successTimersRef.current[cleanId]) {
+                clearTimeout(successTimersRef.current[cleanId]);
+              }
+              successTimersRef.current[cleanId] = setTimeout(() => {
+                if (trackerMountedRef.current) {
+                  setRefreshSuccessOrders((prev) => ({ ...prev, [cleanId]: false }));
+                }
+              }, 2500);
+            }
+          }
+        } else {
+          const errorMsg = res.error || "Falha ao atualizar";
+          setRefreshErrorOrders((prev) => ({ ...prev, [cleanId]: errorMsg }));
+          if (errorTimersRef.current[cleanId]) {
+            clearTimeout(errorTimersRef.current[cleanId]);
+          }
+          errorTimersRef.current[cleanId] = setTimeout(() => {
+            if (trackerMountedRef.current) {
+              setRefreshErrorOrders((prev) => ({ ...prev, [cleanId]: null }));
+            }
+          }, 3000);
+        }
+      } catch (err) {
+        console.warn(`Erro ao atualizar pedido #${cleanId}:`, err);
+        if (trackerMountedRef.current) {
+          setRefreshErrorOrders((prev) => ({ ...prev, [cleanId]: "Erro de rede" }));
+          if (errorTimersRef.current[cleanId]) {
+            clearTimeout(errorTimersRef.current[cleanId]);
+          }
+          errorTimersRef.current[cleanId] = setTimeout(() => {
+            if (trackerMountedRef.current) {
+              setRefreshErrorOrders((prev) => ({ ...prev, [cleanId]: null }));
+            }
+          }, 3000);
+        }
+      } finally {
+        if (abortControllersRef.current[cleanId] === controller) {
+          delete abortControllersRef.current[cleanId];
+        }
+        if (trackerMountedRef.current) {
+          setRefreshingOrders((prev) => ({ ...prev, [cleanId]: false }));
+        }
+      }
+    },
+    [removeOrder, syncOrderStatus]
+  );
+
   if (!orders || orders.length === 0 || isDismissed) {
     return null;
   }
@@ -1051,6 +1181,7 @@ export function FloatingOrderTracker({
           const isExpanded = Boolean(
             expandedOrderId && normalizeCleanOrderId(expandedOrderId) === cleanId
           );
+          const itemTenantSlug = activeItem.tenantSlug || currentTenantSlug;
           return (
             <ActiveOrderFooterItem
               key={cleanId || activeItem.orderId}
@@ -1058,6 +1189,11 @@ export function FloatingOrderTracker({
               cachedOrder={orderDetailsById[cleanId] || null}
               currentTenantSlug={currentTenantSlug}
               isExpanded={isExpanded}
+              isRefreshing={Boolean(refreshingOrders[cleanId])}
+              refreshSuccess={Boolean(refreshSuccessOrders[cleanId])}
+              refreshError={refreshErrorOrders[cleanId] || null}
+              lastCheckedAt={lastCheckByOrder[cleanId]}
+              onRefreshOrder={() => handleRefreshOrder(activeItem.orderId, itemTenantSlug)}
               onToggleExpand={() => toggleExpandOrder(cleanId)}
               onSyncStatus={(rawStatus, updatedOrder) =>
                 syncOrderStatus(rawStatus, updatedOrder, activeItem.orderId)

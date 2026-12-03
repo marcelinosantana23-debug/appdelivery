@@ -2039,6 +2039,10 @@ api.get("/orders/:orderId/status", async (c) => {
     const orderId = c.req.param("orderId");
     const cleanId = orderId.replace(/^#/, "");
 
+    c.header("Cache-Control", "no-cache, no-store, must-revalidate");
+    c.header("Pragma", "no-cache");
+    c.header("Expires", "0");
+
     const kv = (c.env?.KV || c.env?.STORE_KV);
     if (kv) {
       try {

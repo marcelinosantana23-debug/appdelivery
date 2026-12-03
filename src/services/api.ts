@@ -929,14 +929,35 @@ export async function updateTenantCredentialsApi(
 
 export async function fetchOrderDetailsApi(
   orderId: string,
-  slugOrId?: string
+  slugOrId?: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<{ success: boolean; order?: Order; status?: OrderStatus; error?: string }> {
-  try {
-    const rawId = String(orderId || "").trim();
-    if (!rawId) {
-      return { success: false, error: "ID do pedido não informado" };
+  const rawId = String(orderId || "").trim();
+  if (!rawId) {
+    return { success: false, error: "ID do pedido não informado" };
+  }
+  const cleanId = rawId.replace(/^#/, "");
+  const timeoutMs = options?.timeoutMs ?? 10000;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      controller.abort();
+    } else {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
     }
-    const cleanId = rawId.replace(/^#/, "");
+  }
+
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
     const timestamp = Date.now();
     const antiCacheHeaders = {
       "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -949,25 +970,28 @@ export async function fetchOrderDetailsApi(
     let res = await fetch(primaryUrl, {
       method: "GET",
       cache: "no-store",
+      signal: controller.signal,
       headers: antiCacheHeaders,
     });
 
     // 2. Fallback para /api/pedidos/:id
     if (!res.ok && res.status === 404) {
-      const fallbackUrl = `${BASE_URL}/pedidos/${encodeURIComponent(cleanId)}?_t=${timestamp}`;
+      const fallbackUrl = `${BASE_URL}/pedidos/${encodeURIComponent(cleanId)}?_t=${Date.now()}`;
       res = await fetch(fallbackUrl, {
         method: "GET",
         cache: "no-store",
+        signal: controller.signal,
         headers: antiCacheHeaders,
       });
     }
 
     // 3. Fallback com slug da loja /api/tenants/:slug/orders/:id se fornecido
     if (!res.ok && res.status === 404 && slugOrId) {
-      const tenantUrl = `${BASE_URL}/tenants/${encodeURIComponent(slugOrId)}/orders/${encodeURIComponent(cleanId)}?_t=${timestamp}`;
+      const tenantUrl = `${BASE_URL}/tenants/${encodeURIComponent(slugOrId)}/orders/${encodeURIComponent(cleanId)}?_t=${Date.now()}`;
       res = await fetch(tenantUrl, {
         method: "GET",
         cache: "no-store",
+        signal: controller.signal,
         headers: antiCacheHeaders,
       });
     }
@@ -979,6 +1003,15 @@ export async function fetchOrderDetailsApi(
     const data = await res.json();
     const resolvedOrder = data.order || data.pedido;
     if (resolvedOrder) {
+      if (resolvedOrder.id) {
+        const returnedCleanId = String(resolvedOrder.id).trim().replace(/^#/, "");
+        if (returnedCleanId && returnedCleanId !== cleanId) {
+          return {
+            success: false,
+            error: `Resposta divergente: esperado #${cleanId}, recebido #${returnedCleanId}.`,
+          };
+        }
+      }
       return {
         success: true,
         order: resolvedOrder,
@@ -987,7 +1020,18 @@ export async function fetchOrderDetailsApi(
     }
     return { success: false, error: data.error || "Dados do pedido indisponíveis." };
   } catch (err: any) {
+    if (timedOut) {
+      return { success: false, error: "Tempo esgotado ao atualizar o pedido." };
+    }
+    if (err?.name === "AbortError") {
+      return { success: false, error: "Consulta cancelada." };
+    }
     return { success: false, error: err.message || "Erro de conexão ao consultar status do pedido." };
+  } finally {
+    clearTimeout(timeoutId);
+    if (options?.signal) {
+      options.signal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
