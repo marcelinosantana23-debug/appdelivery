@@ -225,6 +225,180 @@ export function getOrderBroadcastChannel(): BroadcastChannel | null {
   return null;
 }
 
+export const ACTIVE_ORDERS_LIST_KEY = "topfood_active_orders_list";
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const FINISHED_GRACE_MS = 8000;
+
+export function normalizeCleanOrderId(id?: string | null): string {
+  return String(id || "").trim().replace(/^#/, "");
+}
+
+function isStoredOrderExpired(item: StoredActiveOrder | null | undefined): boolean {
+  if (!item || !item.orderId) return true;
+  const status = normalizeOrderStatus(item.status);
+  if (status === "done" || status === "cancelled") {
+    const completionTime = item.completedAt || item.timestamp || 0;
+    if (Date.now() - completionTime > FINISHED_GRACE_MS) {
+      return true;
+    }
+  }
+  if (Date.now() - (item.timestamp || 0) > ONE_DAY_MS) {
+    return true;
+  }
+  return false;
+}
+
+function syncLegacyKeysWithList(list: StoredActiveOrder[]): void {
+  try {
+    const primary = list[0];
+    if (primary && primary.orderId) {
+      localStorage.setItem(STORAGE_KEY, primary.orderId);
+      localStorage.setItem(ALT_STORAGE_KEY, primary.orderId);
+      localStorage.setItem(STATUS_STORAGE_KEY, normalizeOrderStatus(primary.status));
+      localStorage.setItem(DATA_STORAGE_KEY, JSON.stringify(primary));
+    } else {
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(ALT_STORAGE_KEY);
+      localStorage.removeItem(DATA_STORAGE_KEY);
+      localStorage.removeItem(STATUS_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function saveActiveOrdersList(list: StoredActiveOrder[]): StoredActiveOrder[] {
+  try {
+    const seen = new Set<string>();
+    const cleanList: StoredActiveOrder[] = [];
+
+    for (const item of list) {
+      if (!item || !item.orderId) continue;
+      const cleanId = normalizeCleanOrderId(item.orderId);
+      if (!cleanId || seen.has(cleanId)) continue;
+      const normalized: StoredActiveOrder = {
+        ...item,
+        orderId: String(item.orderId).trim(),
+        status: normalizeOrderStatus(item.status),
+        timestamp: item.timestamp || Date.now(),
+      };
+      if (isStoredOrderExpired(normalized)) continue;
+      seen.add(cleanId);
+      cleanList.push(normalized);
+    }
+
+    cleanList.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+    if (cleanList.length > 0) {
+      localStorage.setItem(ACTIVE_ORDERS_LIST_KEY, JSON.stringify(cleanList));
+    } else {
+      localStorage.removeItem(ACTIVE_ORDERS_LIST_KEY);
+    }
+    syncLegacyKeysWithList(cleanList);
+    return cleanList;
+  } catch (err) {
+    console.warn("Failed to save active orders list to localStorage:", err);
+    return [];
+  }
+}
+
+export function getActiveOrdersList(currentTenantSlug?: string): StoredActiveOrder[] {
+  try {
+    const rawList = localStorage.getItem(ACTIVE_ORDERS_LIST_KEY);
+    let list: StoredActiveOrder[] = [];
+    let needsPersist = false;
+
+    if (rawList) {
+      try {
+        const parsed = JSON.parse(rawList);
+        if (Array.isArray(parsed)) {
+          list = parsed;
+        }
+      } catch {
+        list = [];
+        needsPersist = true;
+      }
+    }
+
+    // Inclui eventual pedido salvo apenas nas chaves legadas (compatibilidade retroativa)
+    const legacyId = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(ALT_STORAGE_KEY);
+    if (legacyId) {
+      const cleanLegacyId = normalizeCleanOrderId(legacyId);
+      const alreadyInList = list.some(
+        (item) => normalizeCleanOrderId(item?.orderId) === cleanLegacyId
+      );
+      if (cleanLegacyId && !alreadyInList) {
+        const rawLegacyData = localStorage.getItem(DATA_STORAGE_KEY);
+        let legacyItem: StoredActiveOrder | null = null;
+        if (rawLegacyData) {
+          try {
+            legacyItem = JSON.parse(rawLegacyData) as StoredActiveOrder;
+          } catch {
+            legacyItem = null;
+          }
+        }
+        if (!legacyItem || !legacyItem.orderId) {
+          legacyItem = {
+            orderId: String(legacyId).trim(),
+            status: normalizeOrderStatus(localStorage.getItem(STATUS_STORAGE_KEY)),
+            timestamp: Date.now(),
+          };
+        }
+        list.push(legacyItem);
+        needsPersist = true;
+      }
+    }
+
+    const seen = new Set<string>();
+    const validList: StoredActiveOrder[] = [];
+    for (const rawItem of list) {
+      if (!rawItem || !rawItem.orderId) {
+        needsPersist = true;
+        continue;
+      }
+      const cleanId = normalizeCleanOrderId(rawItem.orderId);
+      if (!cleanId || seen.has(cleanId)) {
+        needsPersist = true;
+        continue;
+      }
+      const item: StoredActiveOrder = {
+        ...rawItem,
+        orderId: String(rawItem.orderId).trim(),
+        status: normalizeOrderStatus(rawItem.status),
+        timestamp: rawItem.timestamp || Date.now(),
+      };
+      if (isStoredOrderExpired(item)) {
+        needsPersist = true;
+        continue;
+      }
+      seen.add(cleanId);
+      validList.push(item);
+    }
+
+    validList.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+    if (needsPersist) {
+      if (validList.length > 0) {
+        localStorage.setItem(ACTIVE_ORDERS_LIST_KEY, JSON.stringify(validList));
+      } else {
+        localStorage.removeItem(ACTIVE_ORDERS_LIST_KEY);
+      }
+      syncLegacyKeysWithList(validList);
+    }
+
+    if (currentTenantSlug) {
+      const cleanCurrent = currentTenantSlug.trim().toLowerCase();
+      return validList.filter(
+        (item) => !item.tenantSlug || item.tenantSlug.trim().toLowerCase() === cleanCurrent
+      );
+    }
+
+    return validList;
+  } catch {
+    return [];
+  }
+}
+
 export function saveActiveOrder(
   orderId: string,
   tenantSlug?: string,
@@ -233,33 +407,44 @@ export function saveActiveOrder(
   try {
     if (!orderId) return;
 
+    const cleanTargetId = normalizeCleanOrderId(orderId);
+    if (!cleanTargetId) return;
+
     const normStatus = normalizeOrderStatus(extra?.status || "received");
 
-    // Se o pedido já for finalizado ou cancelado, não salva como ativo
+    // Se o pedido já for finalizado ou cancelado, remove apenas este pedido da lista
     if (normStatus === "done" || normStatus === "cancelled") {
-      clearActiveOrder();
+      clearActiveOrder(orderId);
       return;
     }
 
-    localStorage.setItem(STORAGE_KEY, orderId);
-    localStorage.setItem(ALT_STORAGE_KEY, orderId);
-    localStorage.setItem(STATUS_STORAGE_KEY, normStatus);
+    const currentList = getActiveOrdersList();
+    const existingIndex = currentList.findIndex(
+      (item) => normalizeCleanOrderId(item.orderId) === cleanTargetId
+    );
+    const existing = existingIndex >= 0 ? currentList[existingIndex] : undefined;
 
     const data: StoredActiveOrder = {
-      orderId,
-      tenantSlug,
-      storeName: extra?.storeName,
-      total: extra?.total,
+      orderId: String(orderId).trim(),
+      tenantSlug: tenantSlug || existing?.tenantSlug,
+      storeName: extra?.storeName || existing?.storeName,
+      total: extra?.total !== undefined ? extra.total : existing?.total,
       status: normStatus,
-      orderType: extra?.orderType || "delivery",
-      timestamp: Date.now(),
+      orderType: extra?.orderType || existing?.orderType || "delivery",
+      timestamp: existing?.timestamp || Date.now(),
     };
-    localStorage.setItem(DATA_STORAGE_KEY, JSON.stringify(data));
+
+    const nextList =
+      existingIndex >= 0
+        ? currentList.map((item, idx) => (idx === existingIndex ? data : item))
+        : [data, ...currentList];
+
+    const savedList = saveActiveOrdersList(nextList);
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(
         new CustomEvent("topfood-active-order-updated", {
-          detail: { orderId, status: normStatus, orderData: data },
+          detail: { orderId: data.orderId, status: normStatus, orderData: data, orders: savedList },
         })
       );
     }
@@ -268,7 +453,7 @@ export function saveActiveOrder(
     if (bc) {
       bc.postMessage({
         type: "ACTIVE_ORDER_UPDATED",
-        orderId,
+        orderId: data.orderId,
         status: normStatus,
         orderData: data,
       });
@@ -289,107 +474,58 @@ export function getActiveOrderId(currentTenantSlug?: string): string | null {
 
 export function getActiveOrderData(currentTenantSlug?: string): StoredActiveOrder | null {
   try {
-    const rawId = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(ALT_STORAGE_KEY);
-    const rawData = localStorage.getItem(DATA_STORAGE_KEY);
-
-    if (!rawId) {
-      return null;
-    }
-
-    let parsed: StoredActiveOrder | null = null;
-    if (rawData) {
-      try {
-        parsed = JSON.parse(rawData) as StoredActiveOrder;
-      } catch {
-        parsed = null;
-      }
-    }
-
-    if (!parsed) {
-      const storedStatus = normalizeOrderStatus(localStorage.getItem(STATUS_STORAGE_KEY));
-      parsed = {
-        orderId: rawId,
-        status: storedStatus,
-        timestamp: Date.now(),
-      };
-    } else {
-      parsed.status = normalizeOrderStatus(parsed.status);
-    }
-
-    if (!parsed || !parsed.orderId) {
-      clearActiveOrder();
-      return null;
-    }
-
-    // Regra 1: Pedidos encerrados (done ou cancelled)
-    // Permite uma janela de 8 segundos para a barra do cliente exibir "Entregue" antes de limpar
-    if (parsed.status === "done" || parsed.status === "cancelled") {
-      const completionTime = parsed.completedAt || parsed.timestamp || 0;
-      if (Date.now() - completionTime > 8000) {
-        clearActiveOrder();
-        return null;
-      }
-    }
-
-    // Regra 2: Pedidos com mais de 24 horas expiram automaticamente
-    const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-    if (Date.now() - (parsed.timestamp || 0) > ONE_DAY_MS) {
-      clearActiveOrder();
-      return null;
-    }
-
-    // Regra 3: Se um tenantSlug for especificado, garantir isolamento multi-tenant
-    if (currentTenantSlug && parsed.tenantSlug) {
-      const cleanCurrent = currentTenantSlug.trim().toLowerCase();
-      const cleanStored = parsed.tenantSlug.trim().toLowerCase();
-      if (cleanCurrent !== cleanStored) {
-        // Pedido pertence a outra loja, não exibir nesta
-        return null;
-      }
-    }
-
-    return parsed;
+    const list = getActiveOrdersList(currentTenantSlug);
+    return list[0] || null;
   } catch {
-    clearActiveOrder();
     return null;
   }
 }
 
-export function updateActiveOrderStatus(status: OrderStatus | string): void {
+export function updateActiveOrderStatus(
+  status: OrderStatus | string,
+  targetOrderId?: string
+): void {
   try {
     const norm = normalizeOrderStatus(status);
-    localStorage.setItem(STATUS_STORAGE_KEY, norm);
-    const rawData = localStorage.getItem(DATA_STORAGE_KEY);
-    let orderId = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(ALT_STORAGE_KEY) || "";
+    const currentList = getActiveOrdersList();
+    const fallbackId =
+      targetOrderId ||
+      localStorage.getItem(STORAGE_KEY) ||
+      localStorage.getItem(ALT_STORAGE_KEY) ||
+      currentList[0]?.orderId ||
+      "";
+    const cleanTargetId = normalizeCleanOrderId(fallbackId);
+    if (!cleanTargetId) return;
 
-    let current: StoredActiveOrder = {
-      orderId,
+    const existingIndex = currentList.findIndex(
+      (item) => normalizeCleanOrderId(item.orderId) === cleanTargetId
+    );
+    if (existingIndex < 0) {
+      return;
+    }
+
+    const existing = currentList[existingIndex];
+    const updated: StoredActiveOrder = {
+      ...existing,
       status: norm,
-      timestamp: Date.now(),
+      completedAt:
+        norm === "done" || norm === "cancelled"
+          ? existing.completedAt || Date.now()
+          : existing.completedAt,
     };
 
-    if (rawData) {
-      try {
-        current = JSON.parse(rawData) as StoredActiveOrder;
-        current.status = norm;
-        orderId = current.orderId || orderId;
-      } catch {
-        // ignore
-      }
-    }
-
-    if (norm === "done" || norm === "cancelled") {
-      if (!current.completedAt) {
-        current.completedAt = Date.now();
-      }
-    }
-
-    localStorage.setItem(DATA_STORAGE_KEY, JSON.stringify(current));
+    const nextList = currentList.map((item, idx) => (idx === existingIndex ? updated : item));
+    const savedList = saveActiveOrdersList(nextList);
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(
         new CustomEvent("topfood-active-order-updated", {
-          detail: { orderId, status: norm, orderData: current },
+          detail: {
+            orderId: updated.orderId,
+            status: norm,
+            orderData: updated,
+            orders: savedList,
+          },
         })
       );
     }
@@ -398,9 +534,9 @@ export function updateActiveOrderStatus(status: OrderStatus | string): void {
     if (bc) {
       bc.postMessage({
         type: "ACTIVE_ORDER_UPDATED",
-        orderId,
+        orderId: updated.orderId,
         status: norm,
-        orderData: current,
+        orderData: updated,
       });
     }
   } catch {
@@ -408,8 +544,31 @@ export function updateActiveOrderStatus(status: OrderStatus | string): void {
   }
 }
 
-export function clearActiveOrder(): void {
+export function clearActiveOrder(targetOrderId?: string): void {
   try {
+    if (targetOrderId) {
+      const cleanTargetId = normalizeCleanOrderId(targetOrderId);
+      const currentList = getActiveOrdersList();
+      const remaining = currentList.filter(
+        (item) => normalizeCleanOrderId(item.orderId) !== cleanTargetId
+      );
+      const savedList = saveActiveOrdersList(remaining);
+
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("topfood-active-order-cleared", {
+            detail: { orderId: targetOrderId, orders: savedList },
+          })
+        );
+      }
+      const bc = getOrderBroadcastChannel();
+      if (bc) {
+        bc.postMessage({ type: "ACTIVE_ORDER_CLEARED", orderId: targetOrderId });
+      }
+      return;
+    }
+
+    localStorage.removeItem(ACTIVE_ORDERS_LIST_KEY);
     localStorage.removeItem(STORAGE_KEY);
     localStorage.removeItem(ALT_STORAGE_KEY);
     localStorage.removeItem(DATA_STORAGE_KEY);

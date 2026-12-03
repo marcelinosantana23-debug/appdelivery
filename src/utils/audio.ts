@@ -359,6 +359,10 @@ let lastStatusChimeTime = 0;
  * Recria nós dinamicamente para garantir reprodução imediata mesmo em navegadores móveis (Safari/Chrome).
  */
 export function playOrderStatusUpdateChime(_status?: string): void {
+  if (isStoreAdminRoute()) {
+    return;
+  }
+
   const nowMs = Date.now();
   if (nowMs - lastStatusChimeTime < 250) {
     return;

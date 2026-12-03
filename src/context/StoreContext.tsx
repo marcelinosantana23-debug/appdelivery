@@ -83,7 +83,13 @@ import {
   broadcastOrderUpdate,
   subscribeOrderBroadcast,
 } from "@/utils/ordersChannel";
-import { updateActiveOrderStatus, toStandardStatus, getStatusRank } from "@/utils/orderStorage";
+import {
+  getActiveOrdersList,
+  normalizeCleanOrderId,
+  updateActiveOrderStatus,
+  toStandardStatus,
+  getStatusRank,
+} from "@/utils/orderStorage";
 import type { ToastMessage } from "@/components/common/Toast";
 
 interface StoreContextValue {
@@ -2291,14 +2297,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        const activeId = localStorage.getItem("topfood_active_order_id") || localStorage.getItem("active_order_id");
-        if (
-          !activeId ||
-          activeId === orderId ||
-          activeId.replace(/^#/, "") === cleanId
-        ) {
-          updateActiveOrderStatus(stdStatus as OrderStatus);
-        }
+        updateActiveOrderStatus(stdStatus as OrderStatus, orderId);
       } catch {
         // ignore
       }
@@ -2451,22 +2450,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         )
       );
 
-      // Sincroniza pedido ativo no rastreamento do cliente
+      // Sincroniza pedido ativo na lista multi-pedidos do cliente sem corromper outros pedidos
       try {
-        const activeId = localStorage.getItem("topfood_active_order_id");
-        if (
-          activeId &&
-          (activeId === updatedOrder.id || activeId.replace(/^#/, "") === cleanId)
-        ) {
-          localStorage.setItem("topfood_active_order_status", finalOrder.status);
-          localStorage.setItem("topfood_active_order_data", JSON.stringify(finalOrder));
-          if (typeof window !== "undefined") {
-            window.dispatchEvent(
-              new CustomEvent("topfood-active-order-updated", {
-                detail: { orderId: updatedOrder.id, status: finalOrder.status, order: finalOrder },
-              })
-            );
-          }
+        const activeOrders = getActiveOrdersList();
+        const isTrackedByCustomer = activeOrders.some(
+          (item) => normalizeCleanOrderId(item.orderId) === cleanId
+        );
+        if (isTrackedByCustomer) {
+          updateActiveOrderStatus(finalOrder.status, finalOrder.id);
         }
       } catch {
         // ignore

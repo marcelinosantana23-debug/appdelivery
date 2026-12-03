@@ -9,7 +9,6 @@ import { FloatingCart } from "@/components/customer/FloatingCart";
 import { FloatingOrderTracker } from "@/components/customer/FloatingOrderTracker";
 import { CartDrawer } from "@/components/customer/CartDrawer";
 import { Checkout } from "@/components/customer/Checkout";
-import { OrderTracking } from "@/components/customer/OrderTracking";
 import { AdminPanel } from "@/components/admin/AdminPanel";
 import { SuperAdminPanel } from "@/components/admin/SuperAdminPanel";
 import { SuperAdminLogin } from "@/components/admin/SuperAdminLogin";
@@ -21,10 +20,9 @@ import { PullToRefresh } from "@/components/common/PullToRefresh";
 import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 import type { Product, Order, Tenant } from "@/types";
 import { TopFoodPortal } from "@/components/portal/TopFoodPortal";
-import { getActiveOrderData } from "@/utils/orderStorage";
 import { processSessionNavigation, clearWebStoreSession, markAppAsBooted } from "@/utils/sessionNavigation";
 
-type View = "portal" | "menu" | "checkout" | "tracking" | "admin" | "superadmin";
+type View = "portal" | "menu" | "checkout" | "admin" | "superadmin";
 
 interface CustomerAppProps {
   onStoreAdminClick: () => void;
@@ -44,8 +42,9 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
     platformSettings,
     refreshCurrentStore,
     refreshActiveStories,
+    showToast,
   } = useStore();
-  const { orderId, activeOrderData, orderStatus, recoverOrderState } = useOrder();
+  const { recoverOrderState } = useOrder();
 
   const handleStorePullRefresh = useCallback(async () => {
     await Promise.all([refreshCurrentStore(), refreshActiveStories()]);
@@ -62,16 +61,13 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
     };
   }, [config, platformSettings?.primaryColor]);
   const getInitialCustomerState = (): {
-    view: "menu" | "checkout" | "tracking";
+    view: "menu" | "checkout";
     cartOpen: boolean;
   } => {
     if (typeof window === "undefined") return { view: "menu", cartOpen: false };
     const path = window.location.pathname.toLowerCase();
     if (path.includes("/checkout")) {
       return { view: "checkout", cartOpen: false };
-    }
-    if (path.includes("/rastreio") || path.includes("/acompanhamento") || path.includes("/tracking")) {
-      return { view: "tracking", cartOpen: false };
     }
     if (path.includes("/carrinho") || path === "/carrinho") {
       return { view: "menu", cartOpen: true };
@@ -83,30 +79,25 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
   const [activeCategory, setActiveCategory] = useState("lanches");
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [cartOpen, setCartOpen] = useState(initialCust.cartOpen);
-  const [customerView, setCustomerView] = useState<"menu" | "checkout" | "tracking">(initialCust.view);
-  const [trackedOrder, setTrackedOrder] = useState<Order | null>(() => {
-    const active = getActiveOrderData();
-    const fallbackId = active?.orderId || orderId;
-    if (fallbackId) {
-      const ts = active?.timestamp || activeOrderData?.timestamp || Date.now();
-      const status = active?.status || orderStatus || "received";
-      return {
-        id: fallbackId,
-        customerName: "Cliente",
-        customerPhone: "",
-        items: [],
-        subtotal: active?.total || activeOrderData?.total || 0,
-        deliveryFee: 0,
-        total: active?.total || activeOrderData?.total || 0,
-        status,
-        orderType: active?.orderType || activeOrderData?.orderType || "delivery",
-        paymentMethod: "pix",
-        createdAt: ts,
-        statusHistory: [{ status, timestamp: ts }],
-      };
+  const [customerView, setCustomerView] = useState<"menu" | "checkout">(initialCust.view);
+
+  // Normaliza rotas antigas de rastreio diretamente para a tela inicial da loja
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const path = window.location.pathname.toLowerCase();
+    if (
+      path.includes("/rastreio") ||
+      path.includes("/acompanhamento") ||
+      path.includes("/tracking")
+    ) {
+      const slug = config.slug || "ms-preparacoes";
+      try {
+        window.history.replaceState({ view: "menu", slug }, "", `/loja/${slug}`);
+      } catch {
+        // ignore
+      }
     }
-    return null;
-  });
+  }, [config.slug]);
 
   // Recupera o ID do pedido no OrderContext sempre que mudar de tela dentro da loja
   useEffect(() => {
@@ -162,35 +153,37 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
     }
   };
 
-  const handleGoToTracking = (order: Order) => {
-    setTrackedOrder(order);
-    setCustomerView("tracking");
-    if (typeof window !== "undefined") {
-      const slug = getStoreSlug();
-      const newPath = `/loja/${slug}/rastreio`;
-      window.history.pushState({ view: "tracking" }, "", newPath);
-    }
-  };
+  const handleOrderPlacedSuccess = useCallback(
+    (order: Order) => {
+      setCartOpen(false);
+      setCustomerView("menu");
+      if (typeof window !== "undefined") {
+        const slug = config.slug || "ms-preparacoes";
+        const newPath = `/loja/${slug}`;
+        try {
+          window.history.replaceState({ view: "menu", slug }, "", newPath);
+        } catch {
+          // ignore
+        }
+        window.dispatchEvent(
+          new CustomEvent("topfood-screen-changed", {
+            detail: { customerView: "menu", orderId: order?.id },
+          })
+        );
+      }
+      recoverOrderState();
+      showToast("Pedido confirmado com sucesso!", "success", 4500);
+    },
+    [config.slug, recoverOrderState, showToast]
+  );
 
-  const handleCloseTracking = () => {
-    setCustomerView("menu");
-    if (typeof window !== "undefined") {
-      const slug = getStoreSlug();
-      const newPath = `/loja/${slug}`;
-      window.history.pushState({ view: "menu" }, "", newPath);
-    }
-  };
-
-  // Sincroniza sub-rotas (/carrinho, /checkout, /rastreio) ao usar voltar/avançar no navegador
+  // Sincroniza sub-rotas (/carrinho, /checkout) ao usar voltar/avançar no navegador
   useEffect(() => {
     const handleSubPopState = () => {
       if (typeof window === "undefined") return;
       const path = window.location.pathname.toLowerCase();
       if (path.includes("/checkout")) {
         setCustomerView("checkout");
-        setCartOpen(false);
-      } else if (path.includes("/rastreio") || path.includes("/acompanhamento") || path.includes("/tracking")) {
-        setCustomerView("tracking");
         setCartOpen(false);
       } else if (path.includes("/carrinho")) {
         setCustomerView("menu");
@@ -384,19 +377,7 @@ function CustomerApp({ onStoreAdminClick, onSuperAdminClick, onBackToPortal }: C
     return (
       <Checkout
         onClose={handleCloseCheckout}
-        onOrderPlaced={(order) => {
-          handleGoToTracking(order);
-        }}
-      />
-    );
-  }
-
-  if (customerView === "tracking" && trackedOrder) {
-    return (
-      <OrderTracking
-        order={trackedOrder}
-        onBack={handleCloseTracking}
-        onHome={handleCloseTracking}
+        onOrderPlaced={handleOrderPlacedSuccess}
       />
     );
   }

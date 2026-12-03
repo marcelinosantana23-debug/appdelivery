@@ -31,7 +31,6 @@ import { GlobalReloadButton } from "@/components/common/GlobalReloadButton";
 import { formatPrice, generateOrderId, generateIdempotencyKey, getMerchantSupportWhatsAppUrl, formatTableDisplay, formatTableNumberOnly } from "@/utils/order";
 import { broadcastNewOrder } from "@/utils/ordersChannel";
 import {
-  saveActiveOrder,
   saveCustomerProfile,
   getCustomerProfile,
   clearCustomerProfile,
@@ -372,18 +371,14 @@ export function Checkout({ onClose, onOrderPlaced }: CheckoutProps) {
         broadcastNewOrder(finalOrder);
       } else {
         console.log("[Idempotency] Pedido já havia sido gravado no banco:", finalOrder.id);
-        showToast("Seu pedido já foi localizado e confirmado no sistema!", "success", 4000);
+        if (!onOrderPlaced) {
+          showToast("Seu pedido já foi localizado e confirmado no sistema!", "success", 4000);
+        }
       }
 
-      // 3. Salva o ID do pedido no OrderContext global e no localStorage para rastreamento contínuo
+      // 3. Salva o ID do pedido no OrderContext global e no localStorage para rastreamento no rodapé
       setOrderId(finalOrder.id, {
         tenantSlug: config.slug,
-        storeName: config.name,
-        total: finalOrder.total,
-        status: finalOrder.status,
-        orderType: finalOrder.orderType,
-      });
-      saveActiveOrder(finalOrder.id, config.slug, {
         storeName: config.name,
         total: finalOrder.total,
         status: finalOrder.status,
@@ -403,11 +398,12 @@ export function Checkout({ onClose, onOrderPlaced }: CheckoutProps) {
         return copy;
       });
 
-      // 5. Limpa a sacola e redireciona diretamente para a tela de Pedido Concluído com Sucesso
+      // 5. Limpa a sacola e redireciona diretamente para a tela inicial da loja
       clearCart();
-      setSubmittedOrder(finalOrder);
       if (onOrderPlaced) {
         onOrderPlaced(finalOrder);
+      } else {
+        setSubmittedOrder(finalOrder);
       }
     } catch (err: any) {
       console.error("Erro ao enviar pedido para o servidor:", err);

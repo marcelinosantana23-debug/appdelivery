@@ -121,9 +121,10 @@ export function OrderTracking({ order: initialOrder, onBack, onHome }: OrderTrac
 
     prevStatusRef.current = stdNew;
     statusRef.current = stdNew;
-    updateActiveOrderStatus(stdNew as OrderStatus);
-    syncOrderStatus(stdNew as OrderStatus, updatedOrder || undefined);
-  }, [syncOrderStatus]);
+    const targetOrderId = updatedOrder?.id || order?.id || initialOrder?.id;
+    updateActiveOrderStatus(stdNew as OrderStatus, targetOrderId);
+    syncOrderStatus(stdNew as OrderStatus, updatedOrder || undefined, targetOrderId);
+  }, [syncOrderStatus, order?.id, initialOrder?.id]);
 
   const refreshTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 

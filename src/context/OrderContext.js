@@ -9,11 +9,14 @@ import {
   useState,
 } from "react";
 import {
+  ACTIVE_ORDERS_LIST_KEY,
   clearActiveOrder,
-  getActiveOrderData,
+  getActiveOrdersList,
   getOrderBroadcastChannel,
+  normalizeCleanOrderId,
   normalizeOrderStatus,
   saveActiveOrder,
+  saveActiveOrdersList,
   updateActiveOrderStatus,
 } from "@/utils/orderStorage";
 
@@ -22,142 +25,101 @@ const ALT_STORAGE_KEY = "active_order_id";
 const DATA_STORAGE_KEY = "topfood_active_order_data";
 const STATUS_STORAGE_KEY = "topfood_active_order_status";
 
-function readInitialOrderSnapshot() {
+function readInitialOrdersSnapshot() {
   if (typeof window === "undefined") {
-    return {
-      orderId: null,
-      orderData: null,
-      status: "received",
-    };
+    return [];
   }
-
   try {
-    const active = getActiveOrderData();
-    if (active && active.orderId) {
-      return {
-        orderId: String(active.orderId),
-        orderData: active,
-        status: normalizeOrderStatus(active.status),
-      };
-    }
-
-    const fallbackId =
-      window.localStorage.getItem(STORAGE_KEY) ||
-      window.localStorage.getItem(ALT_STORAGE_KEY);
-    if (fallbackId) {
-      const cleanId = String(fallbackId).trim();
-      if (cleanId) {
-        const storedStatus = normalizeOrderStatus(
-          window.localStorage.getItem(STATUS_STORAGE_KEY)
-        );
-        return {
-          orderId: cleanId,
-          orderData: {
-            orderId: cleanId,
-            status: storedStatus,
-            timestamp: Date.now(),
-          },
-          status: storedStatus,
-        };
-      }
-    }
+    return getActiveOrdersList();
   } catch {
-    // Silencioso caso localStorage esteja bloqueado
+    return [];
   }
+}
 
-  return {
-    orderId: null,
-    orderData: null,
-    status: "received",
-  };
+function areOrderListsEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const itemA = a[i];
+    const itemB = b[i];
+    if (
+      itemA.orderId !== itemB.orderId ||
+      itemA.status !== itemB.status ||
+      itemA.tenantSlug !== itemB.tenantSlug ||
+      itemA.storeName !== itemB.storeName ||
+      itemA.total !== itemB.total ||
+      itemA.orderType !== itemB.orderType ||
+      itemA.completedAt !== itemB.completedAt
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export const OrderContext = createContext(null);
 
 export function OrderProvider({ children }) {
-  const initialRef = useRef(null);
-  if (!initialRef.current) {
-    initialRef.current = readInitialOrderSnapshot();
+  const initialOrdersRef = useRef(null);
+  if (!initialOrdersRef.current) {
+    initialOrdersRef.current = readInitialOrdersSnapshot();
   }
 
-  const [orderId, setOrderIdState] = useState(() => initialRef.current.orderId);
-  const [activeOrderData, setActiveOrderData] = useState(
-    () => initialRef.current.orderData
-  );
-  const [orderStatus, setOrderStatus] = useState(() => initialRef.current.status);
-  const [activeOrder, setActiveOrder] = useState(null);
+  const [orders, setOrders] = useState(() => initialOrdersRef.current);
+  const [orderDetailsById, setOrderDetailsById] = useState({});
+  const [expandedOrderId, setExpandedOrderId] = useState(null);
   const [isDismissed, setIsDismissed] = useState(false);
 
-  // Salva o ID do pedido no localStorage a cada atualização do estado global
+  // Mantém a lista e os IDs sincronizados no localStorage a cada atualização do estado global
   useEffect(() => {
     if (typeof window === "undefined") return;
-    try {
-      if (orderId) {
-        const clean = String(orderId).trim();
-        if (clean) {
-          window.localStorage.setItem(STORAGE_KEY, clean);
-          window.localStorage.setItem(ALT_STORAGE_KEY, clean);
-        }
-      } else {
-        window.localStorage.removeItem(STORAGE_KEY);
-        window.localStorage.removeItem(ALT_STORAGE_KEY);
-      }
-    } catch {
-      // Ignora erro de quota ou modo privado
-    }
-  }, [orderId]);
+    saveActiveOrdersList(orders);
+  }, [orders]);
 
-  // Recupera o estado completo a partir do localStorage (usado ao mudar de tela ou focar o app)
+  // Recupera a lista de pedidos ativos a partir do localStorage (ao mudar de tela, aba ou foco)
   const recoverOrderState = useCallback(() => {
     if (typeof window === "undefined") return null;
 
-    const snapshot = readInitialOrderSnapshot();
-    if (snapshot.orderId) {
-      setOrderIdState((prev) =>
-        prev === snapshot.orderId ? prev : snapshot.orderId
-      );
-      setActiveOrderData(snapshot.orderData);
-      setOrderStatus(snapshot.status);
-      return snapshot.orderId;
-    }
+    const latestList = readInitialOrdersSnapshot();
+    setOrders((prev) => (areOrderListsEqual(prev, latestList) ? prev : latestList));
 
-    setOrderIdState(null);
-    setActiveOrderData(null);
-    setActiveOrder(null);
-    setOrderStatus("received");
-    return null;
+    setExpandedOrderId((prevExpanded) => {
+      if (!prevExpanded) return null;
+      const cleanExp = normalizeCleanOrderId(prevExpanded);
+      const stillExists = latestList.some(
+        (item) => normalizeCleanOrderId(item.orderId) === cleanExp
+      );
+      return stillExists ? prevExpanded : null;
+    });
+
+    return latestList[0] ? latestList[0].orderId : null;
   }, []);
 
-  // Define/atualiza o ID do pedido e persiste imediatamente no localStorage
+  // Adiciona ou atualiza um pedido na lista global sem sobrescrever pedidos de outras lojas
   const setOrderId = useCallback((nextId, extra) => {
     if (!nextId) {
       clearActiveOrder();
-      setOrderIdState(null);
-      setActiveOrderData(null);
-      setActiveOrder(null);
-      setOrderStatus("received");
+      setOrders([]);
+      setOrderDetailsById({});
+      setExpandedOrderId(null);
       setIsDismissed(false);
       return;
     }
 
     const cleanId = String(nextId).trim();
-    if (!cleanId) return;
+    const normCleanId = normalizeCleanOrderId(cleanId);
+    if (!normCleanId) return;
 
-    const existing = getActiveOrderData();
+    const currentList = getActiveOrdersList();
+    const existing = currentList.find(
+      (item) => normalizeCleanOrderId(item.orderId) === normCleanId
+    );
     const resolvedSlug =
       (extra && extra.tenantSlug) || (existing && existing.tenantSlug) || undefined;
     const resolvedStatus = normalizeOrderStatus(
       (extra && extra.status) || (existing && existing.status) || "received"
     );
-
-    if (typeof window !== "undefined") {
-      try {
-        window.localStorage.setItem(STORAGE_KEY, cleanId);
-        window.localStorage.setItem(ALT_STORAGE_KEY, cleanId);
-      } catch {
-        // Ignora erro de storage
-      }
-    }
 
     saveActiveOrder(cleanId, resolvedSlug, {
       storeName:
@@ -175,55 +137,123 @@ export function OrderProvider({ children }) {
         "delivery",
     });
 
-    const refreshed = getActiveOrderData();
-    setOrderIdState(cleanId);
-    setActiveOrderData(
-      refreshed || {
-        orderId: cleanId,
-        tenantSlug: resolvedSlug,
-        status: resolvedStatus,
-        timestamp: Date.now(),
-      }
-    );
-    setOrderStatus(resolvedStatus);
+    const refreshedList = getActiveOrdersList();
+    setOrders(refreshedList);
     setIsDismissed(false);
   }, []);
 
-  const syncOrderStatus = useCallback((rawStatus, updatedOrder) => {
+  const syncOrderStatus = useCallback((rawStatus, updatedOrder, targetOrderId) => {
     const norm = normalizeOrderStatus(rawStatus);
-    setOrderStatus(norm);
-    if (updatedOrder) {
-      setActiveOrder(updatedOrder);
-      if (updatedOrder.id) {
-        const cleanId = String(updatedOrder.id).trim();
-        setOrderIdState((prev) => (prev === cleanId ? prev : cleanId));
-        if (typeof window !== "undefined") {
-          try {
-            window.localStorage.setItem(STORAGE_KEY, cleanId);
-            window.localStorage.setItem(ALT_STORAGE_KEY, cleanId);
-          } catch {
-            // ignore
+    const resolvedId =
+      targetOrderId || (updatedOrder && updatedOrder.id ? updatedOrder.id : null);
+
+    if (updatedOrder && updatedOrder.id) {
+      const cleanKey = normalizeCleanOrderId(updatedOrder.id);
+      if (cleanKey) {
+        setOrderDetailsById((prev) => {
+          const existing = prev[cleanKey];
+          if (
+            existing &&
+            normalizeOrderStatus(existing.status) === normalizeOrderStatus(updatedOrder.status) &&
+            existing.total === updatedOrder.total &&
+            (existing.items ? existing.items.length : 0) ===
+              (updatedOrder.items ? updatedOrder.items.length : 0) &&
+            existing.orderType === updatedOrder.orderType
+          ) {
+            return prev;
           }
-        }
+          return {
+            ...prev,
+            [cleanKey]: updatedOrder,
+          };
+        });
       }
     }
-    updateActiveOrderStatus(norm);
-    const refreshed = getActiveOrderData();
-    if (refreshed) {
-      setActiveOrderData(refreshed);
+
+    if (resolvedId) {
+      updateActiveOrderStatus(norm, resolvedId);
+    } else {
+      updateActiveOrderStatus(norm);
     }
+
+    const refreshedList = getActiveOrdersList();
+    setOrders((prev) => (areOrderListsEqual(prev, refreshedList) ? prev : refreshedList));
   }, []);
 
-  const clearOrder = useCallback(() => {
-    clearActiveOrder();
-    setOrderIdState(null);
-    setActiveOrderData(null);
-    setActiveOrder(null);
-    setOrderStatus("received");
-    setIsDismissed(false);
+  const setActiveOrder = useCallback(
+    (orderOrUpdater) => {
+      if (typeof orderOrUpdater === "function") {
+        setOrderDetailsById((prev) => {
+          const primaryId = orders[0] ? normalizeCleanOrderId(orders[0].orderId) : "";
+          const prevOrder = primaryId ? prev[primaryId] || null : null;
+          const nextOrder = orderOrUpdater(prevOrder);
+          if (!nextOrder || !nextOrder.id) return prev;
+          const cleanKey = normalizeCleanOrderId(nextOrder.id);
+          return { ...prev, [cleanKey]: nextOrder };
+        });
+        return;
+      }
+
+      if (orderOrUpdater && orderOrUpdater.id) {
+        const cleanKey = normalizeCleanOrderId(orderOrUpdater.id);
+        setOrderDetailsById((prev) => ({
+          ...prev,
+          [cleanKey]: orderOrUpdater,
+        }));
+      }
+    },
+    [orders]
+  );
+
+  const removeOrder = useCallback((targetOrderId) => {
+    if (!targetOrderId) return;
+    const cleanTarget = normalizeCleanOrderId(targetOrderId);
+    clearActiveOrder(targetOrderId);
+
+    const remainingList = getActiveOrdersList();
+    setOrders(remainingList);
+
+    setOrderDetailsById((prev) => {
+      if (!prev[cleanTarget]) return prev;
+      const copy = { ...prev };
+      delete copy[cleanTarget];
+      return copy;
+    });
+
+    setExpandedOrderId((prevExpanded) =>
+      prevExpanded && normalizeCleanOrderId(prevExpanded) === cleanTarget
+        ? null
+        : prevExpanded
+    );
   }, []);
 
-  // Listeners globais para recuperar/sincronizar o estado ao mudar de tela, aba ou foco
+  const clearOrder = useCallback(
+    (targetOrderId) => {
+      if (targetOrderId) {
+        removeOrder(targetOrderId);
+        return;
+      }
+      clearActiveOrder();
+      setOrders([]);
+      setOrderDetailsById({});
+      setExpandedOrderId(null);
+      setIsDismissed(false);
+    },
+    [removeOrder]
+  );
+
+  const toggleExpandOrder = useCallback((targetOrderId) => {
+    if (!targetOrderId) {
+      setExpandedOrderId(null);
+      return;
+    }
+    const cleanTarget = normalizeCleanOrderId(targetOrderId);
+    setExpandedOrderId((prev) =>
+      prev && normalizeCleanOrderId(prev) === cleanTarget ? null : cleanTarget
+    );
+  }, []);
+
+  // Listeners globais para recuperar/sincronizar a lista ao mudar de tela, aba ou foco
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
 
@@ -233,6 +263,7 @@ export function OrderProvider({ children }) {
       if (
         !e ||
         !e.key ||
+        e.key === ACTIVE_ORDERS_LIST_KEY ||
         e.key === STORAGE_KEY ||
         e.key === ALT_STORAGE_KEY ||
         e.key === DATA_STORAGE_KEY ||
@@ -255,26 +286,40 @@ export function OrderProvider({ children }) {
 
     const handleCustomUpdated = (e) => {
       const detail = e && e.detail ? e.detail : null;
-      if (detail && detail.orderId) {
-        const incomingId = String(detail.orderId).trim();
-        setOrderIdState(incomingId);
-        if (detail.orderData) {
-          setActiveOrderData(detail.orderData);
-        }
-        if (detail.status) {
-          setOrderStatus(normalizeOrderStatus(detail.status));
-        }
-        setIsDismissed(false);
+      if (detail && Array.isArray(detail.orders)) {
+        setOrders((prev) => (areOrderListsEqual(prev, detail.orders) ? prev : detail.orders));
       } else {
         recoverOrderState();
       }
+      if (detail && detail.order && detail.order.id) {
+        const cleanKey = normalizeCleanOrderId(detail.order.id);
+        setOrderDetailsById((prev) => ({
+          ...prev,
+          [cleanKey]: detail.order,
+        }));
+      }
+      setIsDismissed(false);
     };
 
-    const handleCustomCleared = () => {
-      setOrderIdState(null);
-      setActiveOrderData(null);
-      setActiveOrder(null);
-      setOrderStatus("received");
+    const handleCustomCleared = (e) => {
+      const detail = e && e.detail ? e.detail : null;
+      if (detail && detail.orderId) {
+        const cleanRemoved = normalizeCleanOrderId(detail.orderId);
+        setOrderDetailsById((prev) => {
+          if (!prev[cleanRemoved]) return prev;
+          const copy = { ...prev };
+          delete copy[cleanRemoved];
+          return copy;
+        });
+        setExpandedOrderId((prevExp) =>
+          prevExp && normalizeCleanOrderId(prevExp) === cleanRemoved ? null : prevExp
+        );
+        recoverOrderState();
+      } else {
+        setOrders([]);
+        setOrderDetailsById({});
+        setExpandedOrderId(null);
+      }
     };
 
     window.addEventListener("storage", handleStorage);
@@ -294,7 +339,7 @@ export function OrderProvider({ children }) {
         recoverOrderState();
         setIsDismissed(false);
       } else if (data.type === "ACTIVE_ORDER_CLEARED") {
-        handleCustomCleared();
+        handleCustomCleared({ detail: data.orderId ? { orderId: data.orderId } : null });
       }
     };
     if (bc) {
@@ -316,31 +361,53 @@ export function OrderProvider({ children }) {
     };
   }, [recoverOrderState]);
 
+  const primaryOrderData = orders[0] || null;
+  const primaryOrderId = primaryOrderData ? primaryOrderData.orderId : null;
+  const primaryOrderStatus = primaryOrderData
+    ? normalizeOrderStatus(primaryOrderData.status)
+    : "received";
+  const primaryActiveOrder = primaryOrderId
+    ? orderDetailsById[normalizeCleanOrderId(primaryOrderId)] || null
+    : null;
+
   const value = useMemo(
     () => ({
-      orderId,
-      activeOrderData,
-      orderStatus,
-      activeOrder,
-      tenantSlug: activeOrderData ? activeOrderData.tenantSlug || null : null,
+      orders,
+      orderDetailsById,
+      expandedOrderId,
+      orderId: primaryOrderId,
+      activeOrderData: primaryOrderData,
+      orderStatus: primaryOrderStatus,
+      activeOrder: primaryActiveOrder,
+      tenantSlug: primaryOrderData ? primaryOrderData.tenantSlug || null : null,
+      isDismissed,
+      setOrderId,
+      addOrderToTracker: setOrderId,
+      setActiveOrder,
+      syncOrderStatus,
+      removeOrder,
+      clearOrder,
+      recoverOrderState,
+      setExpandedOrderId,
+      toggleExpandOrder,
+      setIsDismissed,
+    }),
+    [
+      orders,
+      orderDetailsById,
+      expandedOrderId,
+      primaryOrderId,
+      primaryOrderData,
+      primaryOrderStatus,
+      primaryActiveOrder,
       isDismissed,
       setOrderId,
       setActiveOrder,
       syncOrderStatus,
+      removeOrder,
       clearOrder,
       recoverOrderState,
-      setIsDismissed,
-    }),
-    [
-      orderId,
-      activeOrderData,
-      orderStatus,
-      activeOrder,
-      isDismissed,
-      setOrderId,
-      syncOrderStatus,
-      clearOrder,
-      recoverOrderState,
+      toggleExpandOrder,
     ]
   );
 
@@ -351,6 +418,9 @@ export function useOrder() {
   const context = useContext(OrderContext);
   if (!context) {
     return {
+      orders: [],
+      orderDetailsById: {},
+      expandedOrderId: null,
       orderId: null,
       activeOrderData: null,
       orderStatus: "received",
@@ -358,10 +428,14 @@ export function useOrder() {
       tenantSlug: null,
       isDismissed: false,
       setOrderId: () => {},
+      addOrderToTracker: () => {},
       setActiveOrder: () => {},
       syncOrderStatus: () => {},
+      removeOrder: () => {},
       clearOrder: () => {},
       recoverOrderState: () => null,
+      setExpandedOrderId: () => {},
+      toggleExpandOrder: () => {},
       setIsDismissed: () => {},
     };
   }

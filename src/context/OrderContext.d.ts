@@ -11,6 +11,9 @@ export interface SetOrderIdExtra {
 }
 
 export interface OrderContextValue {
+  orders: StoredActiveOrder[];
+  orderDetailsById: Record<string, Order>;
+  expandedOrderId: string | null;
   orderId: string | null;
   activeOrderData: StoredActiveOrder | null;
   orderStatus: OrderStatus;
@@ -18,10 +21,18 @@ export interface OrderContextValue {
   tenantSlug: string | null;
   isDismissed: boolean;
   setOrderId: (nextId: string | null, extra?: SetOrderIdExtra) => void;
+  addOrderToTracker: (nextId: string | null, extra?: SetOrderIdExtra) => void;
   setActiveOrder: Dispatch<SetStateAction<Order | null>>;
-  syncOrderStatus: (rawStatus: OrderStatus | string, updatedOrder?: Order | null) => void;
-  clearOrder: () => void;
+  syncOrderStatus: (
+    rawStatus: OrderStatus | string,
+    updatedOrder?: Order | null,
+    targetOrderId?: string
+  ) => void;
+  removeOrder: (targetOrderId: string) => void;
+  clearOrder: (targetOrderId?: string) => void;
   recoverOrderState: () => string | null;
+  setExpandedOrderId: Dispatch<SetStateAction<string | null>>;
+  toggleExpandOrder: (targetOrderId: string | null) => void;
   setIsDismissed: Dispatch<SetStateAction<boolean>>;
 }
 

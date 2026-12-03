@@ -14,6 +14,7 @@ import {
   Sparkles,
   RefreshCw,
   UtensilsCrossed,
+  Store,
 } from "lucide-react";
 import type { Order, OrderStatus } from "@/types";
 import { fetchOrderDetailsApi } from "@/services/api";
@@ -21,49 +22,144 @@ import { useStore } from "@/context/StoreContext";
 import { useOrder } from "@/context/OrderContext";
 import { formatPrice, getOrderKind } from "@/utils/order";
 import {
-  getActiveOrderData,
+  normalizeCleanOrderId,
   normalizeOrderStatus,
+  type StoredActiveOrder,
 } from "@/utils/orderStorage";
-import { playOrderStatusUpdateChime } from "@/utils/audio";
+import { isStoreAdminRoute, playOrderStatusUpdateChime } from "@/utils/audio";
+
+const SOUND_RANK_KEY_PREFIX = "topfood_notified_stage_";
+const notifiedStageByOrderMap = new Map<string, number>();
+
+function getStageSoundRank(status: OrderStatus): number {
+  switch (status) {
+    case "received":
+      return 0;
+    case "preparing":
+      return 1;
+    case "delivering":
+      return 2;
+    case "done":
+      return 3;
+    case "cancelled":
+    default:
+      return -1;
+  }
+}
+
+function readNotifiedStageRank(cleanId: string, fallbackStatus: OrderStatus): number {
+  if (!cleanId) return getStageSoundRank(fallbackStatus);
+  const memRank = notifiedStageByOrderMap.get(cleanId);
+  if (typeof memRank === "number") {
+    return memRank;
+  }
+  let sessionRank = -1;
+  if (typeof window !== "undefined") {
+    try {
+      const raw = sessionStorage.getItem(`${SOUND_RANK_KEY_PREFIX}${cleanId}`);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (!Number.isNaN(parsed)) {
+          sessionRank = parsed;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const fallbackRank = getStageSoundRank(fallbackStatus);
+  const baseline = Math.max(sessionRank, fallbackRank, 0);
+  notifiedStageByOrderMap.set(cleanId, baseline);
+  if (typeof window !== "undefined") {
+    try {
+      sessionStorage.setItem(`${SOUND_RANK_KEY_PREFIX}${cleanId}`, String(baseline));
+    } catch {
+      // ignore
+    }
+  }
+  return baseline;
+}
+
+function saveNotifiedStageRank(cleanId: string, rank: number): void {
+  if (!cleanId) return;
+  notifiedStageByOrderMap.set(cleanId, rank);
+  if (typeof window !== "undefined") {
+    try {
+      sessionStorage.setItem(`${SOUND_RANK_KEY_PREFIX}${cleanId}`, String(rank));
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function maybePlayAdvancementChime(cleanId: string, nextStatus: OrderStatus): void {
+  if (!cleanId || isStoreAdminRoute()) return;
+  const nextRank = getStageSoundRank(nextStatus);
+  if (nextRank < 1) return;
+  const prevNotifiedRank = readNotifiedStageRank(cleanId, "received");
+  if (nextRank > prevNotifiedRank) {
+    saveNotifiedStageRank(cleanId, nextRank);
+    playOrderStatusUpdateChime(nextStatus);
+  }
+}
 
 interface FloatingOrderTrackerProps {
   currentTenantSlug?: string;
   hasFloatingCart?: boolean;
 }
 
-export function FloatingOrderTracker({
+interface ActiveOrderFooterItemProps {
+  item: StoredActiveOrder;
+  cachedOrder?: Order | null;
+  currentTenantSlug?: string;
+  isExpanded: boolean;
+  onToggleExpand: () => void;
+  onSyncStatus: (rawStatus: OrderStatus | string, updatedOrder?: Order | null) => void;
+  onRemoveOrder: () => void;
+}
+
+function ActiveOrderFooterItem({
+  item,
+  cachedOrder,
   currentTenantSlug,
-  hasFloatingCart = false,
-}: FloatingOrderTrackerProps) {
-  const { config, orders, tenants } = useStore();
-  const {
-    orderId,
-    activeOrderData,
-    orderStatus: status,
-    activeOrder: order,
-    isDismissed,
-    setOrderId,
-    setActiveOrder: setOrder,
-    syncOrderStatus,
-    clearOrder,
-    recoverOrderState,
-    setIsDismissed,
-  } = useOrder();
-  const [isPickup, setIsPickup] = useState(() => activeOrderData?.orderType === "pickup");
-  const [isExpanded, setIsExpanded] = useState(false);
-  const [isCompletedCelebration, setIsCompletedCelebration] = useState(() => status === "done");
+  isExpanded,
+  onToggleExpand,
+  onSyncStatus,
+  onRemoveOrder,
+}: ActiveOrderFooterItemProps) {
+  const { config, orders: storeOrders, tenants } = useStore();
+  const orderId = item.orderId;
+  const cleanId = normalizeCleanOrderId(orderId);
+  const status = normalizeOrderStatus(item.status);
+
+  const [localOrder, setLocalOrder] = useState<Order | null>(cachedOrder || null);
+  const order = cachedOrder || localOrder;
+
+  const [isPickup, setIsPickup] = useState(() => item.orderType === "pickup");
+  const [isCompletedCelebration, setIsCompletedCelebration] = useState(
+    () => status === "done"
+  );
   const [lastCheckTime, setLastCheckTime] = useState<string>(() => {
     return new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
   });
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshSuccess, setRefreshSuccess] = useState(false);
   const refreshTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const removalTimerRef = useRef<NodeJS.Timeout | null>(null);
 
-  // Referência para controlar alterações reais de status e evitar alertas repetidos
   const statusRef = useRef<OrderStatus>(status);
   statusRef.current = status;
 
-  const effectiveTenantSlug = activeOrderData?.tenantSlug || currentTenantSlug || config.slug;
+  const localOrderRef = useRef<Order | null>(order);
+  localOrderRef.current = order;
+
+  const isMountedRef = useRef(true);
+  const onSyncStatusRef = useRef(onSyncStatus);
+  onSyncStatusRef.current = onSyncStatus;
+  const onRemoveOrderRef = useRef(onRemoveOrder);
+  onRemoveOrderRef.current = onRemoveOrder;
+
+  const effectiveTenantSlug = item.tenantSlug || currentTenantSlug || config.slug;
 
   const orderStoreConfig = useMemo(() => {
     if (effectiveTenantSlug && tenants && tenants.length > 0) {
@@ -73,26 +169,33 @@ export function FloatingOrderTracker({
       if (found) {
         return {
           ...config,
-          name: found.name || config.name,
+          name: found.name || item.storeName || config.name,
           slug: found.slug || config.slug,
           whatsapp: found.whatsapp || config.whatsapp,
         };
       }
     }
+    if (item.storeName) {
+      return {
+        ...config,
+        name: item.storeName,
+      };
+    }
     return config;
-  }, [effectiveTenantSlug, tenants, config]);
+  }, [effectiveTenantSlug, tenants, config, item.storeName]);
 
-  // Tipo do pedido lido do banco ('delivery' | 'retirada' | 'mesa'); antes de carregar, usa o tipo salvo localmente
+  const storeDisplayName =
+    item.storeName || orderStoreConfig.name || effectiveTenantSlug || "Loja";
+
   const orderKind = useMemo(() => {
-    if (!order && (isPickup || activeOrderData?.orderType === "pickup")) return "retirada" as const;
-    if (!order && activeOrderData?.orderType === "dine_in") return "mesa" as const;
+    if (!order && (isPickup || item.orderType === "pickup")) return "retirada" as const;
+    if (!order && item.orderType === "dine_in") return "mesa" as const;
     return getOrderKind(order);
-  }, [order, isPickup, activeOrderData?.orderType]);
+  }, [order, isPickup, item.orderType]);
+
   const isDineIn = orderKind === "mesa";
   const isPickupOrder = orderKind === "retirada";
 
-  // Fluxo de 3 etapas (lojista tem só 2 botões) com texto final dinâmico pelo tipo_pedido:
-  // [ Pedido Recebido ] ➔ [ Pedido Aceito ] ➔ [ Saiu para Entrega / Pronto para Retirada no Balcão / Pronto para Servir na Mesa ]
   const currentStepNumber = useMemo(() => {
     const s = normalizeOrderStatus(status);
     switch (s) {
@@ -154,42 +257,56 @@ export function FloatingOrderTracker({
     [step3Label, step3ShortLabel, step3Icon]
   );
 
-  // Link para WhatsApp da loja
   const storeWhatsAppUrl = useMemo(() => {
     const phone = orderStoreConfig.whatsapp ? orderStoreConfig.whatsapp.replace(/\D/g, "") : "";
     if (!phone || !orderId) return null;
-    const storeDisplayName = activeOrderData?.storeName || orderStoreConfig.name;
     const msg = encodeURIComponent(
       `Olá! Gostaria de acompanhar meu pedido #${orderId} na loja ${storeDisplayName}.`
     );
     return `https://wa.me/55${phone}?text=${msg}`;
-  }, [orderStoreConfig.whatsapp, orderStoreConfig.name, activeOrderData?.storeName, orderId]);
+  }, [orderStoreConfig.whatsapp, storeDisplayName, orderId]);
 
-  // Recupera o estado global / localStorage caso ainda não esteja sincronizado ao montar
-  const checkActiveOrder = useCallback(() => {
-    const recoveredId = recoverOrderState();
-    const data = getActiveOrderData();
-
-    if (!recoveredId && !data?.orderId) {
-      return;
+  const scheduleAutoRemoval = useCallback((delayMs: number) => {
+    if (removalTimerRef.current) {
+      clearTimeout(removalTimerRef.current);
     }
+    removalTimerRef.current = setTimeout(() => {
+      if (!isMountedRef.current) return;
+      onRemoveOrderRef.current();
+      setIsCompletedCelebration(false);
+    }, delayMs);
+  }, []);
 
-    const norm = normalizeOrderStatus(data?.status || status);
-    setIsPickup(data?.orderType === "pickup");
-
-    if (norm === "done") {
-      setIsCompletedCelebration(true);
-    }
-  }, [recoverOrderState, status]);
-
-  // Aplica a alteração de status recebida em tempo real da cozinha/admin para este cliente individual
   const applyStatusUpdate = useCallback(
     (rawStatus: OrderStatus | string, updatedOrder?: Order | null) => {
+      if (!isMountedRef.current) return;
       const normStatus = normalizeOrderStatus(rawStatus);
       const prevStatus = statusRef.current;
 
-      if (updatedOrder) {
-        setOrder(updatedOrder);
+      const nextRank = getStageSoundRank(normStatus);
+      const prevRank = getStageSoundRank(prevStatus);
+      // Ignora regressões tardias de cache antigo (exceto cancelamento)
+      if (
+        prevStatus !== "cancelled" &&
+        normStatus !== "cancelled" &&
+        nextRank >= 0 &&
+        prevRank >= 0 &&
+        nextRank < prevRank
+      ) {
+        return;
+      }
+
+      const prevOrder = localOrderRef.current;
+      const hasStatusChanged = normStatus !== prevStatus;
+      const needsOrderHydration = Boolean(
+        updatedOrder &&
+          (!prevOrder ||
+            normalizeOrderStatus(prevOrder.status) !== normStatus ||
+            (updatedOrder.items?.length || 0) !== (prevOrder.items?.length || 0))
+      );
+
+      if (updatedOrder && needsOrderHydration) {
+        setLocalOrder(updatedOrder);
         setIsPickup(
           updatedOrder.orderType === "pickup" ||
             (updatedOrder as any).delivery_type === "pickup"
@@ -200,110 +317,88 @@ export function FloatingOrderTracker({
       const now = new Date();
       setLastCheckTime(now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }));
 
-      // Atualiza o estado global no OrderContext e no localStorage individual daquele cliente
-      syncOrderStatus(normStatus, updatedOrder);
+      if (hasStatusChanged || needsOrderHydration) {
+        onSyncStatusRef.current(normStatus, updatedOrder);
+      }
 
-      // Se o status alterou de fato:
-      if (normStatus !== prevStatus) {
-        // Toca o efeito sonoro suave ("tricks") em cada avanço do status
-        if (prevStatus) {
-          playOrderStatusUpdateChime(normStatus);
-        }
+      if (hasStatusChanged) {
+        maybePlayAdvancementChime(cleanId, normStatus);
 
-        // Se o status for entregue/concluído
         if (normStatus === "done") {
           setIsCompletedCelebration(true);
-          // Mantém "Entregue" visível por 5 segundos antes de remover a barra e o ID do localStorage
-          setTimeout(() => {
-            clearOrder();
-            setIsCompletedCelebration(false);
-          }, 5000);
+          scheduleAutoRemoval(5000);
         } else if (normStatus === "cancelled") {
-          setTimeout(() => {
-            clearOrder();
-          }, 3500);
+          scheduleAutoRemoval(3500);
         }
       }
     },
-    [clearOrder, setOrder, syncOrderStatus]
+    [cleanId, scheduleAutoRemoval]
   );
 
-  // Sincroniza pedido em tempo real com o array de pedidos do StoreContext caso já esteja na memória
+  // Registra estágio inicial já conhecido deste pedido sem tocar som ao montar/trocar de tela
   useEffect(() => {
-    if (!orderId) return;
-    const cleanId = orderId.replace(/^#/, "");
-    const matchingOrder = orders.find(
-      (o) => o.id === orderId || o.id === `#${cleanId}` || o.id.replace(/^#/, "") === cleanId
-    );
+    if (!cleanId) return;
+    readNotifiedStageRank(cleanId, statusRef.current);
+  }, [cleanId]);
 
-    if (matchingOrder) {
+  // Sincroniza caso o StoreContext carregue o mesmo pedido na memória (estritamente pelo cleanId)
+  useEffect(() => {
+    if (!cleanId || isStoreAdminRoute()) return;
+    const matchingOrder = storeOrders.find(
+      (o) =>
+        o.id === orderId ||
+        o.id === `#${cleanId}` ||
+        normalizeCleanOrderId(o.id) === cleanId
+    );
+    if (!matchingOrder) return;
+    const incomingNorm = normalizeOrderStatus(matchingOrder.status);
+    const hasChanged = incomingNorm !== statusRef.current;
+    const needsHydration = !localOrderRef.current;
+    if (hasChanged || needsHydration) {
       applyStatusUpdate(matchingOrder.status, matchingOrder);
     }
-  }, [orders, orderId, applyStatusUpdate]);
+  }, [storeOrders, orderId, cleanId, applyStatusUpdate]);
 
-  // 3. Persistência: Carga pontual inicial no banco (apenas uma vez na inicialização/recarregamento)
+  // Carga pontual inicial no banco para este pedido específico (sem loops de dependência)
   useEffect(() => {
-    if (!orderId) return;
-    let isMounted = true;
-    const cleanId = orderId.replace(/^#/, "");
+    if (!cleanId) return;
+    let isActive = true;
 
     fetchOrderDetailsApi(cleanId, effectiveTenantSlug)
       .then((res) => {
-        if (!isMounted || !res.success || !res.order) return;
+        if (!isActive || !res.success || !res.order) return;
         const norm = normalizeOrderStatus(res.order.status);
-        const now = new Date();
-        setLastCheckTime(now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }));
-        setOrder(res.order);
-        setIsPickup(
-          res.order.orderType === "pickup" || (res.order as any).delivery_type === "pickup"
-        );
-
-        if (norm === "done") {
-          setIsCompletedCelebration(true);
-          syncOrderStatus("done", res.order);
-          statusRef.current = "done";
-          setTimeout(() => {
-            if (isMounted) {
-              clearOrder();
-              setIsCompletedCelebration(false);
-            }
-          }, 5000);
-          return;
-        }
 
         if (norm === "cancelled") {
-          clearOrder();
+          onRemoveOrderRef.current();
           return;
         }
 
-        statusRef.current = norm;
-        syncOrderStatus(norm, res.order);
+        applyStatusUpdate(norm, res.order);
+        if (norm === "done") {
+          setIsCompletedCelebration(true);
+          scheduleAutoRemoval(5000);
+        }
       })
       .catch(() => {});
 
     return () => {
-      isMounted = false;
+      isActive = false;
     };
-  }, [orderId, effectiveTenantSlug, setOrder, syncOrderStatus, clearOrder]);
+  }, [cleanId, effectiveTenantSlug, applyStatusUpdate, scheduleAutoRemoval]);
 
-  // Busca manual no banco de dados ao clicar no botão "Atualizar Status" (spinner)
-  // Filtrado estritamente pelo ID do pedido ativo daquele cliente específico
+  // Busca manual estritamente pelo ID deste pedido específico
   const handleRefreshStatus = useCallback(
     async (e?: React.MouseEvent) => {
       if (e) e.stopPropagation();
+      if (!cleanId || isRefreshing) return;
 
-      // Consulta estritamente pelo ID do pedido ativo daquele cliente específico
-      const activeData = getActiveOrderData();
-      const activeId = orderId || activeData?.orderId;
-
-      if (!activeId || isRefreshing) return;
       setIsRefreshing(true);
       setRefreshSuccess(false);
 
-      const cleanId = String(activeId).trim().replace(/^#/, "");
-
       try {
         const res = await fetchOrderDetailsApi(cleanId, effectiveTenantSlug);
+        if (!isMountedRef.current) return;
         const now = new Date();
         setLastCheckTime(now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }));
 
@@ -314,92 +409,36 @@ export function FloatingOrderTracker({
         if (refreshTimerRef.current) {
           clearTimeout(refreshTimerRef.current);
         }
-        refreshTimerRef.current = setTimeout(() => setRefreshSuccess(false), 2500);
+        refreshTimerRef.current = setTimeout(() => {
+          if (isMountedRef.current) {
+            setRefreshSuccess(false);
+          }
+        }, 2500);
       } catch (err) {
         console.warn("Erro ao buscar status mais recente no banco:", err);
       } finally {
-        setIsRefreshing(false);
+        if (isMountedRef.current) {
+          setIsRefreshing(false);
+        }
       }
     },
-    [orderId, effectiveTenantSlug, applyStatusUpdate, isRefreshing]
+    [cleanId, effectiveTenantSlug, applyStatusUpdate, isRefreshing]
   );
 
-  // Inicialização e listeners de eventos do localStorage e StoreContext
+  // SSE em tempo real individualizado por ID do pedido + sincronização ao retornar foco
   useEffect(() => {
-    checkActiveOrder();
+    if (!cleanId || isCompletedCelebration) return;
 
-    const handleStorageChange = (e: StorageEvent) => {
-      if (
-        e.key === "topfood_active_order_id" ||
-        e.key === "active_order_id" ||
-        e.key === "topfood_active_order_data" ||
-        e.key === "topfood_active_order_status"
-      ) {
-        checkActiveOrder();
-        setIsDismissed(false);
-      }
-    };
-
-    const handleOrderCleared = () => {
-      setIsDismissed(true);
-      setIsCompletedCelebration(false);
-    };
-
-    const handleActiveOrderUpdate = (e: any) => {
-      const detail = e.detail;
-      if (!detail) return;
-
-      const incomingId = String(detail.orderId || "").trim().replace(/^#/, "");
-      const currentCleanId = String(orderId || "").trim().replace(/^#/, "");
-
-      if (incomingId && currentCleanId && incomingId !== currentCleanId) {
-        return;
-      }
-
-      if (detail.orderId && !orderId) {
-        setOrderId(detail.orderId, {
-          tenantSlug: detail.orderData?.tenantSlug || effectiveTenantSlug,
-          storeName: detail.orderData?.storeName,
-          total: detail.orderData?.total,
-          status: detail.status,
-          orderType: detail.orderData?.orderType,
-        });
-      }
-
-      if (detail.status) {
-        applyStatusUpdate(detail.status, detail.order || detail.orderData);
-      }
-      setIsDismissed(false);
-    };
-
-    window.addEventListener("storage", handleStorageChange);
-    window.addEventListener("topfood-active-order-cleared", handleOrderCleared);
-    window.addEventListener("topfood-active-order-updated", handleActiveOrderUpdate);
-
-    return () => {
-      if (refreshTimerRef.current) {
-        clearTimeout(refreshTimerRef.current);
-      }
-      window.removeEventListener("storage", handleStorageChange);
-      window.removeEventListener("topfood-active-order-cleared", handleOrderCleared);
-      window.removeEventListener("topfood-active-order-updated", handleActiveOrderUpdate);
-    };
-  }, [checkActiveOrder, applyStatusUpdate, orderId, setOrderId, setIsDismissed, effectiveTenantSlug]);
-
-  // Conexão de Eventos em Tempo Real (SSE Stream da Cozinha + BroadcastChannel entre abas)
-  useEffect(() => {
-    if (!orderId || isDismissed || isCompletedCelebration) return;
-
-    const cleanId = orderId.replace(/^#/, "");
+    let isActive = true;
     let eventSource: EventSource | null = null;
-    let bc: BroadcastChannel | null = null;
+    let lastErrorFetchAt = 0;
 
-    // 1. Conexão SSE de eventos em tempo real
     try {
       const sseUrl = `/api/orders/${encodeURIComponent(cleanId)}/stream`;
       eventSource = new EventSource(sseUrl);
 
       const handleEventMessage = (e: MessageEvent) => {
+        if (!isActive) return;
         try {
           const payload = JSON.parse(e.data);
           if (payload && payload.status) {
@@ -412,11 +451,16 @@ export function FloatingOrderTracker({
 
       eventSource.addEventListener("status_update", handleEventMessage);
       eventSource.onmessage = handleEventMessage;
-      // Reconexão automática do EventSource + resincronização imediata do status
       eventSource.onerror = () => {
+        if (!isActive) return;
+        const nowMs = Date.now();
+        if (nowMs - lastErrorFetchAt < 10000) return;
+        lastErrorFetchAt = nowMs;
         fetchOrderDetailsApi(cleanId, effectiveTenantSlug)
           .then((res) => {
-            if (res.success && res.order?.status) applyStatusUpdate(res.order.status, res.order);
+            if (isActive && res.success && res.order?.status) {
+              applyStatusUpdate(res.order.status, res.order);
+            }
           })
           .catch(() => {});
       };
@@ -424,37 +468,12 @@ export function FloatingOrderTracker({
       console.warn("EventSource SSE não suportado:", err);
     }
 
-    // 2. BroadcastChannel nativo para comunicação instantânea entre abas no mesmo dispositivo
-    if (typeof window !== "undefined" && "BroadcastChannel" in window) {
-      try {
-        bc = new BroadcastChannel("topfood_order_events");
-        bc.onmessage = (e) => {
-          const data = e.data;
-          if (
-            data &&
-            (data.type === "ORDER_STATUS_CHANGED" || data.type === "ACTIVE_ORDER_UPDATED")
-          ) {
-            const incomingId = (data.orderId || "").replace(/^#/, "");
-            if (incomingId && incomingId === cleanId && data.status) {
-              applyStatusUpdate(data.status, data.order || data.orderData);
-            }
-          } else if (data && data.type === "ACTIVE_ORDER_CLEARED") {
-            if (!isCompletedCelebration) {
-              setIsDismissed(true);
-            }
-          }
-        };
-      } catch (err) {
-        console.warn("BroadcastChannel error:", err);
-      }
-    }
-
-    // 3. Sincronização ao focar ou retornar para a aba
     const handleFocusSync = () => {
+      if (!isActive) return;
       if (document.visibilityState === "visible") {
         fetchOrderDetailsApi(cleanId, effectiveTenantSlug)
           .then((res) => {
-            if (res.success && res.order?.status) {
+            if (isActive && res.success && res.order?.status) {
               applyStatusUpdate(res.order.status, res.order);
             }
           })
@@ -466,27 +485,35 @@ export function FloatingOrderTracker({
     document.addEventListener("visibilitychange", handleFocusSync);
 
     return () => {
+      isActive = false;
       if (eventSource) {
         eventSource.close();
-      }
-      if (bc) {
-        bc.close();
       }
       window.removeEventListener("focus", handleFocusSync);
       document.removeEventListener("visibilitychange", handleFocusSync);
     };
-  }, [orderId, isDismissed, isCompletedCelebration, applyStatusUpdate, effectiveTenantSlug, setIsDismissed]);
+  }, [cleanId, isCompletedCelebration, applyStatusUpdate, effectiveTenantSlug]);
 
-  // Informações de status contextual
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      if (removalTimerRef.current) clearTimeout(removalTimerRef.current);
+    };
+  }, []);
+
   const getStatusDetails = () => {
     const norm = normalizeOrderStatus(status);
     if (norm === "received") {
       return {
         badge: "Pedido Recebido",
+        shortBadge: "Recebido",
         title: "Pedido Recebido!",
         description: "Seu pedido foi registrado e aguarda confirmação da cozinha.",
         accentColor: "text-amber-600 dark:text-amber-400",
-        badgeBg: "bg-amber-100 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300",
+        badgeBg:
+          "bg-amber-100 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300",
         pulseColor: "bg-amber-500",
         icon: PackageCheck,
       };
@@ -494,6 +521,7 @@ export function FloatingOrderTracker({
     if (norm === "preparing") {
       return {
         badge: "Pedido Aceito",
+        shortBadge: "Aceito",
         title: "Pedido Aceito! 🍳",
         description: isDineIn
           ? "Seu pedido foi aceito e está sendo preparado pelo chef."
@@ -501,7 +529,8 @@ export function FloatingOrderTracker({
           ? "Seu pedido foi aceito e está em preparo para o balcão."
           : "A cozinha aceitou seu pedido e está preparando com todo cuidado.",
         accentColor: "text-orange-600 dark:text-orange-400",
-        badgeBg: "bg-orange-100 dark:bg-orange-950/60 border-orange-200 dark:border-orange-800/60 text-orange-800 dark:text-orange-300",
+        badgeBg:
+          "bg-orange-100 dark:bg-orange-950/60 border-orange-200 dark:border-orange-800/60 text-orange-800 dark:text-orange-300",
         pulseColor: "bg-orange-500",
         icon: ChefHat,
       };
@@ -510,10 +539,12 @@ export function FloatingOrderTracker({
       if (isDineIn) {
         return {
           badge: "Pronto para Servir na Mesa",
+          shortBadge: "Pronto na Mesa",
           title: "Pronto para Servir na Mesa! 🍽️",
           description: "Seus pratos já estão prontos e sendo levados até a sua mesa.",
           accentColor: "text-purple-600 dark:text-purple-400",
-          badgeBg: "bg-purple-100 dark:bg-purple-950/60 border-purple-200 dark:border-purple-800/60 text-purple-800 dark:text-purple-300",
+          badgeBg:
+            "bg-purple-100 dark:bg-purple-950/60 border-purple-200 dark:border-purple-800/60 text-purple-800 dark:text-purple-300",
           pulseColor: "bg-purple-500",
           icon: UtensilsCrossed,
         };
@@ -521,20 +552,24 @@ export function FloatingOrderTracker({
       if (isPickupOrder) {
         return {
           badge: "Pronto para Retirada no Balcão",
+          shortBadge: "Pronto no Balcão",
           title: "Pronto para Retirada no Balcão! 🛍️",
           description: "Seu pedido já está pronto! Você já pode retirar no balcão da loja.",
           accentColor: "text-emerald-600 dark:text-emerald-400",
-          badgeBg: "bg-emerald-100 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800/60 text-emerald-800 dark:text-emerald-300",
+          badgeBg:
+            "bg-emerald-100 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800/60 text-emerald-800 dark:text-emerald-300",
           pulseColor: "bg-emerald-500",
           icon: ShoppingBag,
         };
       }
       return {
         badge: "Saiu para Entrega",
+        shortBadge: "Saiu p/ Entrega",
         title: "Saiu para Entrega! 🛵",
         description: "O entregador já está a caminho com seu pedido.",
         accentColor: "text-blue-600 dark:text-blue-400",
-        badgeBg: "bg-blue-100 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800/60 text-blue-800 dark:text-blue-300",
+        badgeBg:
+          "bg-blue-100 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800/60 text-blue-800 dark:text-blue-300",
         pulseColor: "bg-blue-500",
         icon: Bike,
       };
@@ -542,43 +577,466 @@ export function FloatingOrderTracker({
     if (norm === "done") {
       return {
         badge: isDineIn ? "Servido na Mesa" : isPickupOrder ? "Pedido Retirado" : "Pedido Entregue",
-        title: isDineIn ? "Servido na Mesa! 🎉" : isPickupOrder ? "Pedido Retirado! 🎉" : "Pedido Entregue! 🎉",
+        shortBadge: isDineIn ? "Servido" : isPickupOrder ? "Retirado" : "Entregue",
+        title: isDineIn
+          ? "Servido na Mesa! 🎉"
+          : isPickupOrder
+          ? "Pedido Retirado! 🎉"
+          : "Pedido Entregue! 🎉",
         description: "Seu pedido foi finalizado com sucesso. Bom apetite!",
         accentColor: "text-emerald-600 dark:text-emerald-400",
-        badgeBg: "bg-emerald-100 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800/60 text-emerald-800 dark:text-emerald-300",
+        badgeBg:
+          "bg-emerald-100 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800/60 text-emerald-800 dark:text-emerald-300",
         pulseColor: "bg-emerald-500",
         icon: CheckCircle2,
       };
     }
-    // Cancelled
     return {
       badge: "Cancelado",
+      shortBadge: "Cancelado",
       title: "Pedido Cancelado",
       description: "Este pedido foi cancelado pelo estabelecimento.",
       accentColor: "text-red-600 dark:text-red-400",
-      badgeBg: "bg-red-100 dark:bg-red-950/60 border-red-200 dark:border-red-800/60 text-red-800 dark:text-red-300",
+      badgeBg:
+        "bg-red-100 dark:bg-red-950/60 border-red-200 dark:border-red-800/60 text-red-800 dark:text-red-300",
       pulseColor: "bg-red-500",
       icon: X,
     };
   };
 
-  const handleDismiss = (e: React.MouseEvent) => {
+  const handleRemove = (e: React.MouseEvent) => {
     e.stopPropagation();
-    setIsDismissed(true);
+    onRemoveOrder();
   };
 
-  // Se não há pedido ativo ou foi dispensado, NUNCA exibe nada (tela 100% limpa)
-  if (!orderId || isDismissed) {
-    return null;
-  }
-
-  // Se o pedido já for cancelado e não estiver em celebração, oculta imediatamente
   if (status === "cancelled" && !order) {
     return null;
   }
 
   const details = getStatusDetails();
   const ActiveIcon = details.icon;
+  const displayTotal = order?.total ?? item.total ?? 0;
+
+  // MODO COMPACTO / MINIMIZADO (padrão no rodapé para exibir vários pedidos simultâneos)
+  if (!isExpanded) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={onToggleExpand}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onToggleExpand();
+          }
+        }}
+        className={`relative overflow-hidden rounded-2xl border border-gray-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-lg transition-all duration-200 cursor-pointer hover:border-gray-300 dark:hover:border-slate-700 ${
+          status === "done" ? "ring-2 ring-emerald-500/50" : "shadow-black/10"
+        }`}
+      >
+        <div className="h-1 w-full bg-gray-100 dark:bg-slate-800 overflow-hidden">
+          <div
+            className={`h-full transition-all duration-700 ease-out ${
+              status === "done"
+                ? "bg-emerald-500 w-full"
+                : status === "delivering"
+                ? "bg-blue-500 w-3/4"
+                : status === "preparing"
+                ? "bg-orange-500 w-1/2"
+                : "bg-amber-500 w-1/4"
+            }`}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2 px-3 py-2">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <div
+              className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${details.badgeBg}`}
+            >
+              <ActiveIcon className={`h-4 w-4 ${details.accentColor}`} />
+              {status !== "done" && status !== "cancelled" && (
+                <span className="absolute -top-0.5 -right-0.5 flex h-2.5 w-2.5">
+                  <span
+                    className={`animate-ping absolute inline-flex h-full w-full rounded-full ${details.pulseColor} opacity-75`}
+                  />
+                  <span
+                    className={`relative inline-flex rounded-full h-2.5 w-2.5 ${details.pulseColor}`}
+                  />
+                </span>
+              )}
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="inline-flex items-center gap-1 text-xs font-bold text-gray-900 dark:text-white truncate max-w-[130px] sm:max-w-[180px]">
+                  <Store className="h-3 w-3 text-gray-400 shrink-0" />
+                  <span className="truncate">{storeDisplayName}</span>
+                </span>
+                <span className="font-mono text-[11px] font-semibold text-gray-500 dark:text-gray-400">
+                  #{orderId}
+                </span>
+              </div>
+
+              <div className="mt-0.5 flex items-center gap-1.5 flex-wrap">
+                <span
+                  className={`inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-bold leading-none ${details.badgeBg}`}
+                >
+                  {details.shortBadge}
+                </span>
+                {displayTotal > 0 && (
+                  <span className="text-[11px] font-bold text-gray-700 dark:text-gray-200">
+                    {formatPrice(displayTotal, orderStoreConfig)}
+                  </span>
+                )}
+                {refreshSuccess && (
+                  <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                    • Atualizado
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={handleRefreshStatus}
+              disabled={isRefreshing}
+              title="Atualizar status deste pedido"
+              className="flex h-7 w-7 sm:w-auto sm:px-2 items-center justify-center gap-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border border-amber-500/30 text-[11px] font-bold transition cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${isRefreshing ? "animate-spin text-amber-600" : ""}`}
+              />
+              <span className="hidden sm:inline">Atualizar</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleExpand();
+              }}
+              title="Expandir detalhes do pedido"
+              className="flex h-7 items-center gap-1 px-2 rounded-lg bg-gray-100 dark:bg-slate-800 text-[11px] font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-200 dark:hover:bg-slate-700 transition cursor-pointer"
+            >
+              <span className="hidden xs:inline sm:inline">Detalhes</span>
+              <ChevronUp className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRemove}
+              title="Remover pedido da barra"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-gray-400 hover:text-red-500 hover:bg-gray-100 dark:hover:bg-slate-800 transition cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // MODO EXPANDIDO (detalhes do pedido específico selecionado, mantendo os demais na lista)
+  return (
+    <div
+      className={`relative overflow-hidden rounded-2xl sm:rounded-3xl border border-gray-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-2xl transition-all duration-300 ${
+        status === "done"
+          ? "ring-2 ring-emerald-500/50 shadow-emerald-500/10"
+          : "shadow-black/15 hover:shadow-black/20"
+      }`}
+    >
+      {/* Barra de destaque superior de progresso animado */}
+      <div className="h-1.5 w-full bg-gray-100 dark:bg-slate-800 overflow-hidden">
+        <div
+          className={`h-full transition-all duration-700 ease-out ${
+            status === "done"
+              ? "bg-emerald-500 w-full"
+              : status === "delivering"
+              ? "bg-blue-500 w-3/4"
+              : status === "preparing"
+              ? "bg-orange-500 w-1/2"
+              : "bg-amber-500 w-1/4"
+          }`}
+        />
+      </div>
+
+      <div className="p-3.5 sm:p-4">
+        {/* Cabeçalho do Card Expandido */}
+        <div className="flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            <div
+              className={`relative flex h-10 w-10 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-xl sm:rounded-2xl border ${details.badgeBg} shadow-sm`}
+            >
+              <ActiveIcon className={`h-5 w-5 sm:h-6 sm:w-6 ${details.accentColor}`} />
+              {status !== "done" && status !== "cancelled" && (
+                <span className="absolute -top-1 -right-1 flex h-3 w-3">
+                  <span
+                    className={`animate-ping absolute inline-flex h-full w-full rounded-full ${details.pulseColor} opacity-75`}
+                  />
+                  <span
+                    className={`relative inline-flex rounded-full h-3 w-3 ${details.pulseColor}`}
+                  />
+                </span>
+              )}
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-extrabold text-gray-900 dark:text-white truncate max-w-[160px]">
+                  {storeDisplayName}
+                </span>
+                <span className="font-mono text-xs font-bold text-gray-500 dark:text-gray-400">
+                  #{orderId}
+                </span>
+                <span
+                  className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] sm:text-[11px] font-bold ${details.badgeBg}`}
+                >
+                  {details.badge}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-gray-600 dark:text-gray-300 font-medium truncate">
+                {details.description}
+              </p>
+              <p className="mt-0.5 text-[10px] sm:text-[11px] text-gray-500 dark:text-gray-400 font-medium flex items-center gap-1 flex-wrap">
+                <span>
+                  Última atualização às{" "}
+                  <strong className="text-gray-700 dark:text-gray-200 font-semibold">
+                    {lastCheckTime}
+                  </strong>
+                </span>
+                {refreshSuccess && (
+                  <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                    • Atualizado!
+                  </span>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleRefreshStatus}
+              disabled={isRefreshing}
+              className="flex h-8 items-center gap-1.5 px-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border border-amber-500/30 text-xs font-bold transition cursor-pointer shadow-2xs disabled:opacity-60 shrink-0"
+              title="Clique para buscar o status mais recente do pedido no banco D1"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin text-amber-600" : ""}`}
+              />
+              <span className="hidden sm:inline">
+                {isRefreshing ? "Atualizando..." : "Atualizar Status"}
+              </span>
+              <span className="sm:hidden">{isRefreshing ? "..." : "Atualizar"}</span>
+            </button>
+
+            {displayTotal > 0 ? (
+              <span className="hidden sm:inline-block text-xs font-bold text-gray-800 dark:text-gray-100 bg-gray-100 dark:bg-slate-800 px-2.5 py-1 rounded-lg">
+                {formatPrice(displayTotal, orderStoreConfig)}
+              </span>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={onToggleExpand}
+              className="flex h-8 items-center gap-1 px-2 rounded-xl bg-gray-100 dark:bg-slate-800 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-200 dark:hover:bg-slate-700 transition cursor-pointer"
+              title="Minimizar pedido"
+            >
+              <span className="hidden sm:inline">Minimizar</span>
+              <ChevronDown className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRemove}
+              title="Remover pedido da barra"
+              className="flex h-8 w-8 items-center justify-center rounded-xl text-gray-400 hover:text-red-500 hover:bg-gray-100 dark:hover:bg-slate-800 transition cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Linha do tempo com as 3 etapas dinâmicas */}
+        <div className="mt-3.5 pt-2 border-t border-gray-100 dark:border-slate-800/80">
+          <div className="relative flex items-center justify-between">
+            <div className="absolute left-4 right-4 top-4 -translate-y-1/2 h-1 bg-gray-200 dark:bg-slate-800 -z-0 rounded-full" />
+
+            <div
+              className="absolute left-4 top-4 -translate-y-1/2 h-1 bg-emerald-500 -z-0 rounded-full transition-all duration-700 ease-out"
+              style={{
+                width:
+                  currentStepNumber === 1
+                    ? "0%"
+                    : currentStepNumber === 2
+                    ? "50%"
+                    : "calc(100% - 2rem)",
+              }}
+            />
+
+            {stepsConfig.map((s) => {
+              const isPast = s.step < currentStepNumber;
+              const isCurrent = s.step === currentStepNumber;
+              const StepIcon = s.icon;
+
+              let nodeStyles =
+                "bg-gray-100 dark:bg-slate-800 text-gray-400 dark:text-gray-500 border border-gray-200 dark:border-slate-700";
+              let labelStyles = "text-gray-400 dark:text-gray-500 font-medium";
+
+              if (isPast) {
+                nodeStyles = "bg-emerald-500 text-white shadow-sm";
+                labelStyles = "text-emerald-700 dark:text-emerald-400 font-semibold";
+              } else if (isCurrent) {
+                if (s.key === "received") {
+                  nodeStyles = "bg-amber-500 text-white shadow-md ring-4 ring-amber-500/20";
+                  labelStyles = "text-amber-800 dark:text-amber-300 font-bold";
+                } else if (s.key === "preparing") {
+                  nodeStyles = "bg-orange-500 text-white shadow-md ring-4 ring-orange-500/20";
+                  labelStyles = "text-orange-800 dark:text-orange-300 font-bold";
+                } else if (s.key === "delivering") {
+                  nodeStyles = "bg-blue-500 text-white shadow-md ring-4 ring-blue-500/20";
+                  labelStyles = "text-blue-800 dark:text-blue-300 font-bold";
+                } else {
+                  nodeStyles = "bg-emerald-500 text-white shadow-md ring-4 ring-emerald-500/20";
+                  labelStyles = "text-emerald-800 dark:text-emerald-300 font-bold";
+                }
+              }
+
+              return (
+                <div
+                  key={s.step}
+                  className="relative z-10 flex flex-col items-center flex-1 text-center"
+                >
+                  <div
+                    className={`relative flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full transition-all duration-300 ${nodeStyles}`}
+                  >
+                    {isPast ? (
+                      <CheckCircle2 className="h-4 w-4 sm:h-5 sm:w-5 stroke-[2.5]" />
+                    ) : (
+                      <StepIcon className={`h-4 w-4 sm:h-4.5 sm:w-4.5 ${isCurrent ? "scale-110" : ""}`} />
+                    )}
+
+                    {isCurrent && status !== "done" && status !== "cancelled" && (
+                      <span className="absolute inset-0 -z-10 animate-ping rounded-full bg-current opacity-30" />
+                    )}
+                  </div>
+
+                  <span
+                    className={`mt-1.5 text-[10px] sm:text-[11px] leading-tight transition-colors ${labelStyles}`}
+                  >
+                    <span className="hidden sm:inline">{s.label}</span>
+                    <span className="sm:hidden">{s.shortLabel}</span>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Aviso de conclusão comemorativo automático */}
+        {isCompletedCelebration && (
+          <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 p-2.5 text-xs text-emerald-800 dark:text-emerald-200 animate-fade-in">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-emerald-600 shrink-0" />
+              <span className="font-semibold">Pedido concluído! O aviso sumirá em instantes.</span>
+            </div>
+            <span className="text-[10px] text-emerald-600 font-mono">Concluído</span>
+          </div>
+        )}
+
+        {/* Resumo detalhado do pedido expandido */}
+        <div className="mt-3.5 pt-3 border-t border-gray-100 dark:border-slate-800 text-xs space-y-2.5 animate-slide-down">
+          {order?.items && order.items.length > 0 ? (
+            <div className="rounded-xl bg-gray-50 dark:bg-slate-800/60 p-2.5 space-y-1.5">
+              <p className="font-bold text-gray-700 dark:text-gray-300 text-[11px] uppercase tracking-wider">
+                Itens do Pedido:
+              </p>
+              <div className="max-h-36 overflow-y-auto space-y-1 divide-y divide-gray-100 dark:divide-slate-700/50">
+                {(order?.items || []).map((orderItem, idx) => {
+                  const productPrice = orderItem?.product?.price ?? (orderItem as any)?.price ?? 0;
+                  const productName =
+                    orderItem?.product?.name || (orderItem as any)?.name || "Item";
+                  const selectedOptions = Array.isArray(orderItem?.selectedOptions)
+                    ? orderItem.selectedOptions
+                    : [];
+                  const itemTotal =
+                    orderItem?.totalPrice ??
+                    (productPrice +
+                      selectedOptions.reduce((acc, opt) => acc + (opt?.price || 0), 0)) *
+                      (orderItem?.quantity || 1);
+                  return (
+                    <div key={idx} className="flex justify-between items-start pt-1 first:pt-0">
+                      <span className="text-gray-800 dark:text-gray-200 font-medium">
+                        {orderItem?.quantity || 1}x {productName}
+                      </span>
+                      <span className="text-gray-500 dark:text-gray-400 font-mono">
+                        {formatPrice(itemTotal, orderStoreConfig)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div className="flex items-center gap-2 rounded-xl bg-gray-50 dark:bg-slate-800/60 p-2 text-gray-700 dark:text-gray-300">
+              <MapPin className="h-4 w-4 text-gray-400 shrink-0" />
+              <span className="truncate">
+                {isDineIn
+                  ? "Consumo no Local (Mesa)"
+                  : isPickupOrder
+                  ? "Retirada no Balcão da Loja"
+                  : order?.address
+                  ? `${order.address.street}, ${order.address.number}`
+                  : "Entrega em Domicílio"}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 rounded-xl bg-gray-50 dark:bg-slate-800/60 p-2 text-gray-700 dark:text-gray-300">
+              <CreditCard className="h-4 w-4 text-gray-400 shrink-0" />
+              <span className="capitalize truncate">
+                Pagamento: {order?.paymentMethod || "Não informado"}
+              </span>
+            </div>
+          </div>
+
+          {storeWhatsAppUrl && (
+            <a
+              href={storeWhatsAppUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center justify-center gap-2 w-full rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2 px-3 transition text-xs shadow-sm"
+            >
+              <Phone className="h-3.5 w-3.5" />
+              Falar com {storeDisplayName} no WhatsApp
+            </a>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function FloatingOrderTracker({
+  currentTenantSlug,
+  hasFloatingCart = false,
+}: FloatingOrderTrackerProps) {
+  const {
+    orders,
+    orderDetailsById,
+    expandedOrderId,
+    isDismissed,
+    syncOrderStatus,
+    removeOrder,
+    toggleExpandOrder,
+  } = useOrder();
+
+  if (!orders || orders.length === 0 || isDismissed) {
+    return null;
+  }
 
   return (
     <div
@@ -587,281 +1045,27 @@ export function FloatingOrderTracker({
         hasFloatingCart ? "bottom-24 sm:bottom-28" : "bottom-3 sm:bottom-4"
       }`}
     >
-      <div className="mx-auto max-w-xl pointer-events-auto">
-        <div
-          className={`relative overflow-hidden rounded-2xl sm:rounded-3xl border border-gray-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-2xl transition-all duration-300 ${
-            status === "done"
-              ? "ring-2 ring-emerald-500/50 shadow-emerald-500/10"
-              : "shadow-black/15 hover:shadow-black/20"
-          }`}
-        >
-          {/* Barra de destaque superior de progresso animado */}
-          <div className="h-1.5 w-full bg-gray-100 dark:bg-slate-800 overflow-hidden">
-            <div
-              className={`h-full transition-all duration-700 ease-out ${
-                status === "done"
-                  ? "bg-emerald-500 w-full"
-                  : status === "delivering"
-                  ? "bg-blue-500 w-3/4"
-                  : status === "preparing"
-                  ? "bg-orange-500 w-1/2"
-                  : "bg-amber-500 w-1/4"
-              }`}
+      <div className="mx-auto max-w-xl pointer-events-auto max-h-[60vh] overflow-y-auto space-y-2 pr-0.5">
+        {orders.map((activeItem) => {
+          const cleanId = normalizeCleanOrderId(activeItem.orderId);
+          const isExpanded = Boolean(
+            expandedOrderId && normalizeCleanOrderId(expandedOrderId) === cleanId
+          );
+          return (
+            <ActiveOrderFooterItem
+              key={cleanId || activeItem.orderId}
+              item={activeItem}
+              cachedOrder={orderDetailsById[cleanId] || null}
+              currentTenantSlug={currentTenantSlug}
+              isExpanded={isExpanded}
+              onToggleExpand={() => toggleExpandOrder(cleanId)}
+              onSyncStatus={(rawStatus, updatedOrder) =>
+                syncOrderStatus(rawStatus, updatedOrder, activeItem.orderId)
+              }
+              onRemoveOrder={() => removeOrder(activeItem.orderId)}
             />
-          </div>
-
-          <div className="p-3.5 sm:p-4">
-            {/* Cabeçalho do Card Flutuante */}
-            <div className="flex items-center justify-between gap-2.5">
-              <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                {/* Ícone com pulso em tempo real */}
-                <div
-                  className={`relative flex h-10 w-10 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-xl sm:rounded-2xl border ${details.badgeBg} shadow-sm`}
-                >
-                  <ActiveIcon className={`h-5 w-5 sm:h-6 sm:w-6 ${details.accentColor}`} />
-                  {status !== "done" && status !== "cancelled" && (
-                    <span className="absolute -top-1 -right-1 flex h-3 w-3">
-                      <span
-                        className={`animate-ping absolute inline-flex h-full w-full rounded-full ${details.pulseColor} opacity-75`}
-                      />
-                      <span
-                        className={`relative inline-flex rounded-full h-3 w-3 ${details.pulseColor}`}
-                      />
-                    </span>
-                  )}
-                </div>
-
-                {/* Textos de identificação e status atual */}
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono text-xs font-bold text-gray-900 dark:text-white">
-                      Pedido #{orderId}
-                    </span>
-                    <span
-                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] sm:text-[11px] font-bold ${details.badgeBg}`}
-                    >
-                      {details.badge}
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-xs text-gray-600 dark:text-gray-300 font-medium truncate">
-                    {details.description}
-                  </p>
-                  <p className="mt-0.5 text-[10px] sm:text-[11px] text-gray-500 dark:text-gray-400 font-medium flex items-center gap-1 flex-wrap">
-                    <span>Última atualização às <strong className="text-gray-700 dark:text-gray-200 font-semibold">{lastCheckTime}</strong></span>
-                    {refreshSuccess && (
-                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">• Atualizado!</span>
-                    )}
-                  </p>
-                </div>
-              </div>
-
-              {/* Ações da direita: Botão Atualizar Status, Resumo, expandir e fechar */}
-              <div className="flex items-center gap-1.5 shrink-0">
-                {/* Botão Atualizar Status */}
-                <button
-                  type="button"
-                  id="floating-tracker-refresh-btn"
-                  onClick={handleRefreshStatus}
-                  disabled={isRefreshing}
-                  className="flex h-8 items-center gap-1.5 px-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border border-amber-500/30 text-xs font-bold transition cursor-pointer shadow-2xs disabled:opacity-60 shrink-0"
-                  title="Clique para buscar o status mais recente do pedido no banco D1"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin text-amber-600" : ""}`} />
-                  <span className="hidden sm:inline">{isRefreshing ? "Atualizando..." : "Atualizar Status"}</span>
-                  <span className="sm:hidden">{isRefreshing ? "..." : "Atualizar"}</span>
-                </button>
-                {(order?.total || activeOrderData?.total) ? (
-                  <span className="hidden sm:inline-block text-xs font-bold text-gray-800 dark:text-gray-100 bg-gray-100 dark:bg-slate-800 px-2.5 py-1 rounded-lg">
-                    {formatPrice(order?.total ?? activeOrderData?.total ?? 0, orderStoreConfig)}
-                  </span>
-                ) : null}
-
-                <button
-                  type="button"
-                  onClick={() => setIsExpanded((prev) => !prev)}
-                  className="flex h-8 items-center gap-1 px-2 rounded-xl bg-gray-100 dark:bg-slate-800 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-200 dark:hover:bg-slate-700 transition cursor-pointer"
-                  title={isExpanded ? "Ocultar resumo" : "Ver resumo"}
-                >
-                  <span className="hidden sm:inline">{isExpanded ? "Ocultar" : "Resumo"}</span>
-                  {isExpanded ? (
-                    <ChevronUp className="h-4 w-4" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4" />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  id="dismiss-tracker-banner"
-                  onClick={handleDismiss}
-                  title="Minimizar acompanhamento"
-                  className="flex h-8 w-8 items-center justify-center rounded-xl text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-slate-800 transition cursor-pointer"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            {/* As 4 Etapas Visuais Simples:
-                [ Pedido Recebido ] ➔ [ Em Preparo ] ➔ [ Saiu para Entrega ] ➔ [ Concluído ] */}
-            <div className="mt-3.5 pt-2 border-t border-gray-100 dark:border-slate-800/80">
-              <div className="relative flex items-center justify-between">
-                {/* Linha de fundo dos conectores */}
-                <div className="absolute left-4 right-4 top-4 -translate-y-1/2 h-1 bg-gray-200 dark:bg-slate-800 -z-0 rounded-full" />
-
-                {/* Linha de progresso preenchida em tempo real */}
-                <div
-                  className="absolute left-4 top-4 -translate-y-1/2 h-1 bg-emerald-500 -z-0 rounded-full transition-all duration-700 ease-out"
-                  style={{
-                    width:
-                      currentStepNumber === 1
-                        ? "0%"
-                        : currentStepNumber === 2
-                        ? "50%"
-                        : "calc(100% - 2rem)",
-                  }}
-                />
-
-                {/* Os 3 Nós das Etapas */}
-                {stepsConfig.map((s) => {
-                  const isPast = s.step < currentStepNumber;
-                  const isCurrent = s.step === currentStepNumber;
-                  const StepIcon = s.icon;
-
-                  let nodeStyles = "bg-gray-100 dark:bg-slate-800 text-gray-400 dark:text-gray-500 border border-gray-200 dark:border-slate-700";
-                  let labelStyles = "text-gray-400 dark:text-gray-500 font-medium";
-
-                  if (isPast) {
-                    nodeStyles = "bg-emerald-500 text-white shadow-sm";
-                    labelStyles = "text-emerald-700 dark:text-emerald-400 font-semibold";
-                  } else if (isCurrent) {
-                    if (s.key === "received") {
-                      nodeStyles = "bg-amber-500 text-white shadow-md ring-4 ring-amber-500/20";
-                      labelStyles = "text-amber-800 dark:text-amber-300 font-bold";
-                    } else if (s.key === "preparing") {
-                      nodeStyles = "bg-orange-500 text-white shadow-md ring-4 ring-orange-500/20";
-                      labelStyles = "text-orange-800 dark:text-orange-300 font-bold";
-                    } else if (s.key === "delivering") {
-                      nodeStyles = "bg-blue-500 text-white shadow-md ring-4 ring-blue-500/20";
-                      labelStyles = "text-blue-800 dark:text-blue-300 font-bold";
-                    } else {
-                      nodeStyles = "bg-emerald-500 text-white shadow-md ring-4 ring-emerald-500/20";
-                      labelStyles = "text-emerald-800 dark:text-emerald-300 font-bold";
-                    }
-                  }
-
-                  return (
-                    <div
-                      key={s.step}
-                      className="relative z-10 flex flex-col items-center flex-1 text-center"
-                    >
-                      <div
-                        className={`relative flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full transition-all duration-300 ${nodeStyles}`}
-                      >
-                        {isPast ? (
-                          <CheckCircle2 className="h-4 w-4 sm:h-5 sm:w-5 stroke-[2.5]" />
-                        ) : (
-                          <StepIcon className={`h-4 w-4 sm:h-4.5 sm:w-4.5 ${isCurrent ? "scale-110" : ""}`} />
-                        )}
-
-                        {/* Efeito pulsante na etapa atual */}
-                        {isCurrent && status !== "done" && status !== "cancelled" && (
-                          <span className="absolute inset-0 -z-10 animate-ping rounded-full bg-current opacity-30" />
-                        )}
-                      </div>
-
-                      <span className={`mt-1.5 text-[10px] sm:text-[11px] leading-tight transition-colors ${labelStyles}`}>
-                        <span className="hidden sm:inline">{s.label}</span>
-                        <span className="sm:hidden">{s.shortLabel}</span>
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Aviso de conclusão comemorativo automático */}
-            {isCompletedCelebration && (
-              <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 p-2.5 text-xs text-emerald-800 dark:text-emerald-200 animate-fade-in">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 text-emerald-600 shrink-0" />
-                  <span className="font-semibold">Pedido concluído! O aviso sumirá em instantes.</span>
-                </div>
-                <span className="text-[10px] text-emerald-600 font-mono">Concluído</span>
-              </div>
-            )}
-
-            {/* Seção resumida expansível (Sem modais ou telas extras) */}
-            {isExpanded && (
-              <div className="mt-3.5 pt-3 border-t border-gray-100 dark:border-slate-800 text-xs space-y-2.5 animate-slide-down">
-                {/* Itens do pedido */}
-                {order?.items && order.items.length > 0 ? (
-                  <div className="rounded-xl bg-gray-50 dark:bg-slate-800/60 p-2.5 space-y-1.5">
-                    <p className="font-bold text-gray-700 dark:text-gray-300 text-[11px] uppercase tracking-wider">
-                      Itens do Pedido:
-                    </p>
-                    <div className="max-h-36 overflow-y-auto space-y-1 divide-y divide-gray-100 dark:divide-slate-700/50">
-                      {(order?.items || []).map((item, idx) => {
-                        const productPrice = item?.product?.price ?? (item as any)?.price ?? 0;
-                        const productName = item?.product?.name || (item as any)?.name || "Item";
-                        const selectedOptions = Array.isArray(item?.selectedOptions) ? item.selectedOptions : [];
-                        const itemTotal =
-                          item?.totalPrice ??
-                          ((productPrice +
-                            selectedOptions.reduce((acc, opt) => acc + (opt?.price || 0), 0)) *
-                            (item?.quantity || 1));
-                        return (
-                          <div key={idx} className="flex justify-between items-start pt-1 first:pt-0">
-                            <span className="text-gray-800 dark:text-gray-200 font-medium">
-                              {item?.quantity || 1}x {productName}
-                            </span>
-                            <span className="text-gray-500 dark:text-gray-400 font-mono">
-                              {formatPrice(itemTotal, config)}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : null}
-
-                {/* Detalhes de entrega ou retirada */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <div className="flex items-center gap-2 rounded-xl bg-gray-50 dark:bg-slate-800/60 p-2 text-gray-700 dark:text-gray-300">
-                    <MapPin className="h-4 w-4 text-gray-400 shrink-0" />
-                    <span className="truncate">
-                      {isPickup
-                        ? "Retirada no Balcão da Loja"
-                        : order?.address
-                        ? `${order.address.street}, ${order.address.number}`
-                        : "Entrega em Domicílio"}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2 rounded-xl bg-gray-50 dark:bg-slate-800/60 p-2 text-gray-700 dark:text-gray-300">
-                    <CreditCard className="h-4 w-4 text-gray-400 shrink-0" />
-                    <span className="capitalize truncate">
-                      Pagamento: {order?.paymentMethod || "Não informado"}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Botão de contato direto pelo WhatsApp se disponível */}
-                {storeWhatsAppUrl && (
-                  <a
-                    href={storeWhatsAppUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex items-center justify-center gap-2 w-full rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2 px-3 transition text-xs shadow-sm"
-                  >
-                    <Phone className="h-3.5 w-3.5" />
-                    Falar com a Loja no WhatsApp
-                  </a>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -869,4 +1073,3 @@ export function FloatingOrderTracker({
 
 export const FloatingOrderStatus = FloatingOrderTracker;
 export const OrderTracker = FloatingOrderTracker;
-
