@@ -155,6 +155,7 @@ interface StoreContextValue {
   addOrder: (order: Order) => Promise<Order | null>;
   updateOrderStatus: (orderId: string, status: OrderStatus) => Promise<void>;
   newOrderIds: string[];
+  viewedOrderIds: string[];
   clearNewOrderFlag: (orderId: string) => void;
   soundEnabled: boolean;
   toggleSound: () => void;
@@ -630,6 +631,35 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Inicializa o carrinho com os itens salvos para esta loja/sessão
   const [cart, setCart] = useState<CartItem[]>(() => loadSavedCart(initialSlug));
   const [newOrderIds, setNewOrderIds] = useState<string[]>([]);
+  const [viewedOrderIds, setViewedOrderIds] = useState<string[]>(() => {
+    if (typeof window === "undefined") return [];
+    try {
+      const raw = localStorage.getItem("topfood_admin_viewed_order_ids");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const markOrderAsViewed = useCallback((orderId: string) => {
+    const cleanId = String(orderId || "").trim().replace(/^#/, "");
+    if (!cleanId) return;
+    setViewedOrderIds((prev) => {
+      if (prev.includes(cleanId)) return prev;
+      const next = [cleanId, ...prev].slice(0, 300);
+      try {
+        localStorage.setItem("topfood_admin_viewed_order_ids", JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
   // Mapa de fixação definitiva de status no painel do lojista (blinda contra reversão para pendente por SSE antigo ou polling)
   const pinnedStatusMapRef = useRef<Map<string, { status: string; timestamp: number; rank: number }>>(new Map());
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
@@ -2243,8 +2273,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       pinnedStatusMapRef.current.set(cleanId, { status: stdStatus, timestamp: Date.now(), rank });
       pinnedStatusMapRef.current.set(`#${cleanId}`, { status: stdStatus, timestamp: Date.now(), rank });
 
-      // Remove imediatamente das notificações de novos pedidos (cessa piscar e alarme imediatamente)
+      // Remove imediatamente das notificações de novos pedidos e marca como visualizado/atendido
       setNewOrderIds((prev) => prev.filter((id) => id !== orderId && id !== cleanId && id !== `#${cleanId}`));
+      markOrderAsViewed(orderId);
 
       // 1. Atualização otimista imediata na interface React (sem travamento)
       let targetOrder: Order | null = null;
@@ -2325,12 +2356,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         console.warn("Erro de rede ao sincronizar status do pedido:", err);
       }
     },
-    [currentTenant, currentSlug, showToast]
+    [currentTenant, currentSlug, showToast, markOrderAsViewed]
   );
 
-  const clearNewOrderFlag = useCallback((orderId: string) => {
-    setNewOrderIds((prev) => prev.filter((id) => id !== orderId));
-  }, []);
+  const clearNewOrderFlag = useCallback(
+    (orderId: string) => {
+      const cleanId = String(orderId || "").trim().replace(/^#/, "");
+      setNewOrderIds((prev) =>
+        prev.filter((id) => id !== orderId && id !== cleanId && id !== `#${cleanId}`)
+      );
+      markOrderAsViewed(orderId);
+    },
+    [markOrderAsViewed]
+  );
 
   // ---------------- ESCUTA DE PEDIDOS EM TEMPO REAL (EVENTOS SSE + BROADCASTCHANNEL - ZERO POLLING) ----------------
   const knownOrderIdsRef = useRef<Set<string>>(new Set());
@@ -2744,11 +2782,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           })
           .sort((a: Order, b: Order) => getTime(b.createdAt) - getTime(a.createdAt));
 
+        const hadInitialLoad = knownOrderIdsRef.current.size > 0;
+        const newlyDiscoveredIds: string[] = [];
         setOrders(filtered);
         filtered.forEach((o) => {
+          const cleanId = o.id.replace(/^#/, "");
+          const isKnown =
+            knownOrderIdsRef.current.has(o.id) ||
+            knownOrderIdsRef.current.has(cleanId) ||
+            knownOrderIdsRef.current.has(`#${cleanId}`);
+          if (hadInitialLoad && !isKnown && toStandardStatus(o.status) === "PENDENTE") {
+            newlyDiscoveredIds.push(o.id);
+          }
           knownOrderIdsRef.current.add(o.id);
-          knownOrderIdsRef.current.add(o.id.replace(/^#/, ""));
+          knownOrderIdsRef.current.add(cleanId);
         });
+        if (newlyDiscoveredIds.length > 0) {
+          setNewOrderIds((prev) => Array.from(new Set([...newlyDiscoveredIds, ...prev])));
+        }
         return filtered;
       }
     } catch (err) {
@@ -3489,6 +3540,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         addOrder,
         updateOrderStatus,
         newOrderIds,
+        viewedOrderIds,
         clearNewOrderFlag,
         soundEnabled,
         toggleSound,

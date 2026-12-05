@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -46,6 +46,7 @@ import { StoreQrCodePlate } from "./StoreQrCodePlate";
 import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 import { GlobalReloadButton } from "@/components/common/GlobalReloadButton";
 import { ForceAppUpdateButton } from "@/components/common/AppUpdateBanner";
+import { toStandardStatus, isOrderConcluded } from "@/utils/orderStorage";
 import type { Tenant } from "@/types";
 
 interface AdminPanelProps {
@@ -67,6 +68,7 @@ export function AdminPanel({ onExit, onGoToSuperAdmin, onViewStoreFront, initial
     toggleStore,
     orders,
     newOrderIds,
+    viewedOrderIds,
     config,
     currentTenant,
     selectTenant,
@@ -202,9 +204,39 @@ export function AdminPanel({ onExit, onGoToSuperAdmin, onViewStoreFront, initial
     }
   }, [currentUser, currentTenant, tenants, selectTenant]);
 
-  const activeOrders = orders.filter(
-    (o) => o.status !== "done" && o.status !== "cancelled"
-  ).length;
+  const viewedOrderIdSet = useMemo(() => {
+    const set = new Set<string>();
+    viewedOrderIds.forEach((id) => {
+      const clean = String(id || "").trim().replace(/^#/, "");
+      if (clean) set.add(clean);
+    });
+    return set;
+  }, [viewedOrderIds]);
+
+  const newOrderIdSet = useMemo(() => {
+    const set = new Set<string>();
+    newOrderIds.forEach((id) => {
+      const clean = String(id || "").trim().replace(/^#/, "");
+      if (clean) set.add(clean);
+    });
+    return set;
+  }, [newOrderIds]);
+
+  // Contador apenas de pedidos novos/não visualizados ou pendentes ainda não abertos/liberados
+  const unreadOrdersCount = useMemo(() => {
+    return orders.filter((o) => {
+      const cleanId = String(o.id || "").trim().replace(/^#/, "");
+      if (!cleanId) return false;
+      if (isOrderConcluded(o.status)) return false;
+      const std = toStandardStatus(o.status);
+      const isViewed = viewedOrderIdSet.has(cleanId);
+      const isNew = newOrderIdSet.has(cleanId);
+      if (std === "PENDENTE") {
+        return !isViewed;
+      }
+      return isNew && !isViewed;
+    }).length;
+  }, [orders, viewedOrderIdSet, newOrderIdSet]);
 
   // Estado de desbloqueio do áudio em dispositivos móveis (Safari iOS e Chrome Android)
   const [audioUnlocked, setAudioUnlocked] = useState<boolean>(() => isAudioUnlocked());
@@ -568,15 +600,17 @@ export function AdminPanel({ onExit, onGoToSuperAdmin, onViewStoreFront, initial
             icon={<Package className="h-4 w-4" />}
           >
             Pedidos
-            {hasPendingOrders ? (
-              <span className="ml-1.5 flex items-center gap-1 rounded-full bg-red-500 px-2 py-0.5 text-xs font-black text-white animate-pulse">
-                <Bell className="h-3 w-3 animate-bounce" />
-                {pendingOrders.length} novo{pendingOrders.length > 1 ? "s" : ""}
-              </span>
-            ) : activeOrders > 0 ? (
-              <span className="ml-1.5 rounded-full bg-red-600 px-1.5 py-0.5 text-xs font-bold text-white">
-                {activeOrders}
-              </span>
+            {unreadOrdersCount > 0 ? (
+              hasPendingOrders ? (
+                <span className="ml-1.5 flex items-center gap-1 rounded-full bg-red-500 px-2 py-0.5 text-xs font-black text-white animate-pulse">
+                  <Bell className="h-3 w-3 animate-bounce" />
+                  {unreadOrdersCount} novo{unreadOrdersCount > 1 ? "s" : ""}
+                </span>
+              ) : (
+                <span className="ml-1.5 rounded-full bg-red-600 px-1.5 py-0.5 text-xs font-bold text-white">
+                  {unreadOrdersCount}
+                </span>
+              )
             ) : null}
           </TabButton>
           <TabButton
