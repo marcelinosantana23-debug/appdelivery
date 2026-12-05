@@ -103,6 +103,58 @@ function maybePlayAdvancementChime(cleanId: string, nextStatus: OrderStatus): vo
   }
 }
 
+const AUTO_HIDE_FINAL_STAGE_MS = 6000;
+const AUTO_DISMISSED_KEY_PREFIX = "topfood_auto_dismissed_order_";
+const FINAL_STAGE_TS_PREFIX = "topfood_final_stage_ts_";
+const autoDismissedOrdersSet = new Set<string>();
+
+function isOrderAutoDismissed(cleanId: string): boolean {
+  if (!cleanId) return false;
+  if (autoDismissedOrdersSet.has(cleanId)) return true;
+  if (typeof window !== "undefined") {
+    try {
+      if (sessionStorage.getItem(`${AUTO_DISMISSED_KEY_PREFIX}${cleanId}`) === "1") {
+        autoDismissedOrdersSet.add(cleanId);
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+function markOrderAutoDismissed(cleanId: string): void {
+  if (!cleanId) return;
+  autoDismissedOrdersSet.add(cleanId);
+  if (typeof window !== "undefined") {
+    try {
+      sessionStorage.setItem(`${AUTO_DISMISSED_KEY_PREFIX}${cleanId}`, "1");
+      sessionStorage.removeItem(`${FINAL_STAGE_TS_PREFIX}${cleanId}`);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function getOrSetFinalStageTimestamp(cleanId: string): number {
+  const now = Date.now();
+  if (!cleanId || typeof window === "undefined") return now;
+  try {
+    const raw = sessionStorage.getItem(`${FINAL_STAGE_TS_PREFIX}${cleanId}`);
+    if (raw) {
+      const parsed = Number(raw);
+      if (!Number.isNaN(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+    sessionStorage.setItem(`${FINAL_STAGE_TS_PREFIX}${cleanId}`, String(now));
+  } catch {
+    // ignore
+  }
+  return now;
+}
+
 interface FloatingOrderTrackerProps {
   currentTenantSlug?: string;
   hasFloatingCart?: boolean;
@@ -278,16 +330,54 @@ function ActiveOrderFooterItem({
     return `https://wa.me/55${phone}?text=${msg}`;
   }, [orderStoreConfig.whatsapp, storeDisplayName, orderId]);
 
-  const scheduleAutoRemoval = useCallback((delayMs: number) => {
+  const isFinalStage = status === "delivering" || status === "done";
+  const isCancelled = status === "cancelled";
+
+  // Garante que ao atingir a etapa final (pronto / concluído / entregue) ou cancelamento,
+  // a barra permaneça visível por 6 segundos e suma automaticamente sem reabrir depois
+  useEffect(() => {
+    if (!cleanId) return undefined;
+
+    if (!isFinalStage && !isCancelled) {
+      if (removalTimerRef.current) {
+        clearTimeout(removalTimerRef.current);
+        removalTimerRef.current = null;
+      }
+      return undefined;
+    }
+
+    if (isOrderAutoDismissed(cleanId)) {
+      onRemoveOrderRef.current();
+      return undefined;
+    }
+
+    let delayMs = 3500;
+    if (isFinalStage) {
+      const reachedAt = getOrSetFinalStageTimestamp(cleanId);
+      const elapsed = Date.now() - reachedAt;
+      delayMs = Math.max(0, AUTO_HIDE_FINAL_STAGE_MS - elapsed);
+    }
+
     if (removalTimerRef.current) {
       clearTimeout(removalTimerRef.current);
+      removalTimerRef.current = null;
     }
+
     removalTimerRef.current = setTimeout(() => {
+      removalTimerRef.current = null;
+      markOrderAutoDismissed(cleanId);
       if (!isMountedRef.current) return;
-      onRemoveOrderRef.current();
       setIsCompletedCelebration(false);
+      onRemoveOrderRef.current();
     }, delayMs);
-  }, []);
+
+    return () => {
+      if (removalTimerRef.current) {
+        clearTimeout(removalTimerRef.current);
+        removalTimerRef.current = null;
+      }
+    };
+  }, [cleanId, isFinalStage, isCancelled]);
 
   const applyStatusUpdate = useCallback(
     (rawStatus: OrderStatus | string, updatedOrder?: Order | null) => {
@@ -338,13 +428,10 @@ function ActiveOrderFooterItem({
 
         if (normStatus === "done") {
           setIsCompletedCelebration(true);
-          scheduleAutoRemoval(5000);
-        } else if (normStatus === "cancelled") {
-          scheduleAutoRemoval(3500);
         }
       }
     },
-    [cleanId, scheduleAutoRemoval]
+    [cleanId]
   );
 
   // Registra estágio inicial já conhecido deste pedido sem tocar som ao montar/trocar de tela
@@ -386,6 +473,7 @@ function ActiveOrderFooterItem({
         const norm = normalizeOrderStatus(res.order.status);
 
         if (norm === "cancelled") {
+          markOrderAutoDismissed(cleanId);
           onRemoveOrderRef.current();
           return;
         }
@@ -393,7 +481,6 @@ function ActiveOrderFooterItem({
         applyStatusUpdate(norm, res.order);
         if (norm === "done") {
           setIsCompletedCelebration(true);
-          scheduleAutoRemoval(5000);
         }
       })
       .catch(() => {});
@@ -402,7 +489,7 @@ function ActiveOrderFooterItem({
       isActive = false;
       controller.abort();
     };
-  }, [cleanId, effectiveTenantSlug, applyStatusUpdate, scheduleAutoRemoval]);
+  }, [cleanId, effectiveTenantSlug, applyStatusUpdate]);
 
   // Dispara refresh individualizado deste orderId gerenciado pelo estado refreshingOrders[cleanId]
   const handleRefreshStatus = useCallback(
@@ -594,6 +681,7 @@ function ActiveOrderFooterItem({
 
   const handleRemove = (e: React.MouseEvent) => {
     e.stopPropagation();
+    markOrderAutoDismissed(cleanId);
     onRemoveOrder();
   };
 
@@ -619,16 +707,14 @@ function ActiveOrderFooterItem({
           }
         }}
         className={`relative overflow-hidden rounded-2xl border border-gray-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-lg transition-all duration-200 cursor-pointer hover:border-gray-300 dark:hover:border-slate-700 ${
-          status === "done" ? "ring-2 ring-emerald-500/50" : "shadow-black/10"
+          status === "done" || status === "delivering" ? "ring-2 ring-emerald-500/50" : "shadow-black/10"
         }`}
       >
         <div className="h-1 w-full bg-gray-100 dark:bg-slate-800 overflow-hidden">
           <div
             className={`h-full transition-all duration-700 ease-out ${
-              status === "done"
+              status === "done" || status === "delivering"
                 ? "bg-emerald-500 w-full"
-                : status === "delivering"
-                ? "bg-blue-500 w-3/4"
                 : status === "preparing"
                 ? "bg-orange-500 w-1/2"
                 : "bg-amber-500 w-1/4"
@@ -738,7 +824,7 @@ function ActiveOrderFooterItem({
   return (
     <div
       className={`relative overflow-hidden rounded-2xl sm:rounded-3xl border border-gray-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-2xl transition-all duration-300 ${
-        status === "done"
+        status === "done" || status === "delivering"
           ? "ring-2 ring-emerald-500/50 shadow-emerald-500/10"
           : "shadow-black/15 hover:shadow-black/20"
       }`}
@@ -747,10 +833,8 @@ function ActiveOrderFooterItem({
       <div className="h-1.5 w-full bg-gray-100 dark:bg-slate-800 overflow-hidden">
         <div
           className={`h-full transition-all duration-700 ease-out ${
-            status === "done"
+            status === "done" || status === "delivering"
               ? "bg-emerald-500 w-full"
-              : status === "delivering"
-              ? "bg-blue-500 w-3/4"
               : status === "preparing"
               ? "bg-orange-500 w-1/2"
               : "bg-amber-500 w-1/4"
@@ -1113,6 +1197,7 @@ export function FloatingOrderTracker({
             maybePlayAdvancementChime(cleanId, normStatus);
 
             if (normStatus === "cancelled") {
+              markOrderAutoDismissed(cleanId);
               removeOrder(targetOrderId);
             } else {
               syncOrderStatus(normStatus, res.order, targetOrderId);
@@ -1164,7 +1249,15 @@ export function FloatingOrderTracker({
     [removeOrder, syncOrderStatus]
   );
 
-  if (!orders || orders.length === 0 || isDismissed) {
+  const visibleOrders = useMemo(
+    () =>
+      (orders || []).filter(
+        (activeItem) => !isOrderAutoDismissed(normalizeCleanOrderId(activeItem.orderId))
+      ),
+    [orders]
+  );
+
+  if (visibleOrders.length === 0 || isDismissed) {
     return null;
   }
 
@@ -1176,7 +1269,7 @@ export function FloatingOrderTracker({
       }`}
     >
       <div className="mx-auto max-w-xl pointer-events-auto max-h-[60vh] overflow-y-auto space-y-2 pr-0.5">
-        {orders.map((activeItem) => {
+        {visibleOrders.map((activeItem) => {
           const cleanId = normalizeCleanOrderId(activeItem.orderId);
           const isExpanded = Boolean(
             expandedOrderId && normalizeCleanOrderId(expandedOrderId) === cleanId
@@ -1198,7 +1291,10 @@ export function FloatingOrderTracker({
               onSyncStatus={(rawStatus, updatedOrder) =>
                 syncOrderStatus(rawStatus, updatedOrder, activeItem.orderId)
               }
-              onRemoveOrder={() => removeOrder(activeItem.orderId)}
+              onRemoveOrder={() => {
+                markOrderAutoDismissed(cleanId);
+                removeOrder(activeItem.orderId);
+              }}
             />
           );
         })}
