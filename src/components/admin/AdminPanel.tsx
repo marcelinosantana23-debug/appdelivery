@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -31,7 +31,12 @@ import {
   unlockAudioContext,
   isAudioUnlocked,
   subscribeAudioUnlock,
+  subscribeAudioPlaybackBlocked,
+  isAudioPlaybackBlocked,
   playAudioActivatedConfirmation,
+  hasSavedAlarmConsent,
+  saveAlarmConsent,
+  prepareAlarmAudioElement,
 } from "@/utils/audio";
 import { registerMerchantPushToken, unregisterMerchantPushToken } from "@/utils/pushNotifications";
 import { AdminLogin } from "./AdminLogin";
@@ -238,43 +243,125 @@ export function AdminPanel({ onExit, onGoToSuperAdmin, onViewStoreFront, initial
     }).length;
   }, [orders, viewedOrderIdSet, newOrderIdSet]);
 
-  // Estado de desbloqueio do áudio em dispositivos móveis (Safari iOS e Chrome Android)
+  // Identifica pedidos pendentes aguardando aceite do lojista
+  const pendingOrders = useMemo(
+    () => orders.filter((o) => toStandardStatus(o.status) === "PENDENTE"),
+    [orders]
+  );
+  const hasPendingOrders = pendingOrders.length > 0;
+  const pendingOrdersKey = useMemo(
+    () => pendingOrders.map((o) => o.id).join(","),
+    [pendingOrders]
+  );
+
+  // Estado persistido de aceite do som (topfood_alarm_unlocked = '1') + estado da sessão/bloqueio
+  const [alarmConsentSaved, setAlarmConsentSaved] = useState<boolean>(() => hasSavedAlarmConsent());
   const [audioUnlocked, setAudioUnlocked] = useState<boolean>(() => isAudioUnlocked());
+  const [audioBlocked, setAudioBlocked] = useState<boolean>(() => isAudioPlaybackBlocked());
+
+  const hasPendingOrdersRef = useRef(hasPendingOrders);
+  hasPendingOrdersRef.current = hasPendingOrders;
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+  const alarmConsentSavedRef = useRef(alarmConsentSaved);
+  alarmConsentSavedRef.current = alarmConsentSaved;
+  const notifiedBrowserOrderIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    // Subscreve a alterações no estado de desbloqueio do áudio
-    const unsubscribe = subscribeAudioUnlock((unlocked) => {
+    if (alarmConsentSaved) {
+      prepareAlarmAudioElement();
+    }
+  }, [alarmConsentSaved]);
+
+  useEffect(() => {
+    const unsubUnlock = subscribeAudioUnlock((unlocked) => {
       setAudioUnlocked(unlocked);
     });
+    const unsubBlocked = subscribeAudioPlaybackBlocked((blocked) => {
+      setAudioBlocked(blocked);
+    });
 
-    // Desbloqueia automaticamente no primeiro toque ou clique na tela
-    const handleFirstTouch = async () => {
-      const ok = await unlockAudioContext();
-      if (ok) {
-        setAudioUnlocked(true);
+    // Destrava automaticamente no primeiro pointerdown / click / toque quando já há aceite salvo
+    // (ou caso o navegador tenha suspendido o áudio ao ir para segundo plano)
+    const handleUserGesture = () => {
+      const blockedNow = isAudioPlaybackBlocked();
+      if (isAudioUnlocked() && !blockedNow) {
+        return;
+      }
+
+      if (!alarmConsentSavedRef.current && !blockedNow) {
+        // Ainda permite pré-aquecer o AudioContext silenciosamente no navegador
+        void unlockAudioContext();
+        return;
+      }
+
+      void unlockAudioContext().then((ok) => {
+        if (ok) {
+          setAudioUnlocked(true);
+          setAudioBlocked(false);
+          if (blockedNow && hasPendingOrdersRef.current && soundEnabledRef.current) {
+            void playPendingOrderAlarm({ force: true });
+          }
+        }
+      });
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState !== "visible") return;
+      if (alarmConsentSavedRef.current && soundEnabledRef.current && hasPendingOrdersRef.current) {
+        void playPendingOrderAlarm();
       }
     };
 
-    window.addEventListener("touchstart", handleFirstTouch, { capture: true, passive: true });
-    window.addEventListener("touchend", handleFirstTouch, { capture: true, passive: true });
-    window.addEventListener("click", handleFirstTouch, { capture: true, passive: true });
+    window.addEventListener("pointerdown", handleUserGesture, { capture: true, passive: true });
+    window.addEventListener("click", handleUserGesture, { capture: true, passive: true });
+    window.addEventListener("touchstart", handleUserGesture, { capture: true, passive: true });
+    window.addEventListener("touchend", handleUserGesture, { capture: true, passive: true });
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    window.addEventListener("focus", handleVisibilityOrFocus);
 
     return () => {
-      unsubscribe();
-      window.removeEventListener("touchstart", handleFirstTouch, true);
-      window.removeEventListener("touchend", handleFirstTouch, true);
-      window.removeEventListener("click", handleFirstTouch, true);
+      unsubUnlock();
+      unsubBlocked();
+      window.removeEventListener("pointerdown", handleUserGesture, true);
+      window.removeEventListener("click", handleUserGesture, true);
+      window.removeEventListener("touchstart", handleUserGesture, true);
+      window.removeEventListener("touchend", handleUserGesture, true);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
     };
   }, []);
 
   const handleActivateAudio = useCallback(async () => {
+    saveAlarmConsent();
+    setAlarmConsentSaved(true);
+
     const ok = await unlockAudioContext();
-    if (ok) {
-      setAudioUnlocked(true);
+    setAudioUnlocked(ok);
+    setAudioBlocked(false);
+
+    if (hasPendingOrdersRef.current) {
+      await playPendingOrderAlarm({ force: true });
+    } else {
       playAudioActivatedConfirmation();
-      showToast("Som do alarme ativado com sucesso!", "success");
     }
+    showToast("Som do alarme ativado com sucesso!", "success");
   }, [showToast]);
+
+  const handleRetryBlockedAudio = useCallback(async () => {
+    saveAlarmConsent();
+    setAlarmConsentSaved(true);
+
+    await unlockAudioContext();
+    setAudioUnlocked(true);
+    setAudioBlocked(false);
+
+    if (hasPendingOrdersRef.current) {
+      await playPendingOrderAlarm({ force: true });
+    } else {
+      playAudioActivatedConfirmation();
+    }
+  }, []);
 
   // Registra automaticamente o token de notificação Push da sessão do Lojista logado
   useEffect(() => {
@@ -285,14 +372,91 @@ export function AdminPanel({ onExit, onGoToSuperAdmin, onViewStoreFront, initial
     }
   }, [isAdminAuthed, config?.slug, currentUser?.id]);
 
-  // Identifica pedidos pendentes aguardando aceite do lojista (status 'received' ou 'PENDENTE')
-  const pendingOrders = orders.filter((o) => o.status === "received" || o.status === "PENDENTE" || (o as any).status === "pending");
-  const hasPendingOrders = pendingOrders.length > 0;
+  // Helper de notificação visual do navegador quando a aba está em segundo plano ou som bloqueado
+  const triggerBrowserVisualNotification = useCallback(
+    (orderId: string, customerName?: string) => {
+      if (typeof window === "undefined" || !("Notification" in window)) return;
+      if (Notification.permission !== "granted") return;
+      const cleanId = String(orderId || "").replace(/^#/, "");
+      if (!cleanId || notifiedBrowserOrderIdsRef.current.has(cleanId)) return;
+      notifiedBrowserOrderIdsRef.current.add(cleanId);
+
+      const storeLabel = getSafeDisplayName(config?.name, "Top Food");
+      const title = `🚨 Novo Pedido #${cleanId} - ${storeLabel}`;
+      const body = customerName
+        ? `Cliente: ${customerName}. Clique para aceitar o pedido.`
+        : "Novo pedido aguardando aceite no painel.";
+
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.ready
+          .then((reg) =>
+            reg.showNotification(title, {
+              body,
+              tag: `topfood-order-${cleanId}`,
+              requireInteraction: true,
+            })
+          )
+          .catch(() => {
+            try {
+              new Notification(title, { body, tag: `topfood-order-${cleanId}` });
+            } catch {
+              // ignore
+            }
+          });
+      } else {
+        try {
+          new Notification(title, { body, tag: `topfood-order-${cleanId}` });
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [config?.name]
+  );
+
+  // Dispara alarme imediato ao receber evento em tempo real + notificação visual se em segundo plano
+  useEffect(() => {
+    if (!isAdminAuthed) return;
+
+    const handleRealtimeNewOrder = (ev: Event) => {
+      const customEv = ev as CustomEvent<{ order?: { id?: string; customerName?: string } }>;
+      const incoming = customEv?.detail?.order;
+
+      if (soundEnabledRef.current) {
+        void playPendingOrderAlarm({ force: true }).then((played) => {
+          if ((!played || document.hidden) && incoming?.id) {
+            triggerBrowserVisualNotification(incoming.id, incoming.customerName);
+          }
+        });
+      } else if (document.hidden && incoming?.id) {
+        triggerBrowserVisualNotification(incoming.id, incoming.customerName);
+      }
+    };
+
+    window.addEventListener("new-delivery-order-received", handleRealtimeNewOrder);
+    return () => {
+      window.removeEventListener("new-delivery-order-received", handleRealtimeNewOrder);
+    };
+  }, [isAdminAuthed, triggerBrowserVisualNotification]);
+
+  // Atualiza título da aba enquanto houver pedidos pendentes aguardando aceite
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const baseTitle = document.title.replace(/^\(\d+\)\s*🚨\s*Novo Pedido!\s*-\s*/i, "");
+    if (isAdminAuthed && hasPendingOrders) {
+      document.title = `(${pendingOrders.length}) 🚨 Novo Pedido! - ${baseTitle || "Top Food"}`;
+      return () => {
+        document.title = baseTitle || "Top Food";
+      };
+    }
+    return undefined;
+  }, [isAdminAuthed, hasPendingOrders, pendingOrders.length]);
+
+  const pendingOrdersRef = useRef(pendingOrders);
+  pendingOrdersRef.current = pendingOrders;
 
   // =========================================================================
-  // REQUISITO 2: ALARME SONORO REPETITIVO (A CADA 5 SEGUNDOS) PARA PEDIDOS PENDENTES
-  // Começa a tocar assim que chega um novo pedido e se repete automaticamente a cada 5 segundos
-  // até que o lojista clique no botão para aceitar o pedido, momento em que o alarme para de vez.
+  // ALARME SONORO REPETITIVO (A CADA 5 SEGUNDOS) PARA PEDIDOS PENDENTES
   // =========================================================================
   useEffect(() => {
     if (!isAdminAuthed || !soundEnabled || !hasPendingOrders) {
@@ -300,17 +464,24 @@ export function AdminPanel({ onExit, onGoToSuperAdmin, onViewStoreFront, initial
     }
 
     // Toca imediatamente na detecção do pedido pendente
-    playPendingOrderAlarm();
+    void playPendingOrderAlarm().then((played) => {
+      if (!played || document.hidden) {
+        const firstPending = pendingOrdersRef.current[0];
+        if (firstPending) {
+          triggerBrowserVisualNotification(firstPending.id, firstPending.customerName);
+        }
+      }
+    });
 
-    // Repete a cada 5 segundos enquanto houver pedido com status "received"
+    // Repete a cada 5 segundos enquanto houver pedido pendente
     const alarmInterval = setInterval(() => {
-      playPendingOrderAlarm();
+      void playPendingOrderAlarm();
     }, 5000);
 
     return () => {
       clearInterval(alarmInterval);
     };
-  }, [isAdminAuthed, soundEnabled, hasPendingOrders]);
+  }, [isAdminAuthed, soundEnabled, hasPendingOrders, pendingOrdersKey, triggerBrowserVisualNotification]);
 
   // INTERVALO DE 5 SEGUNDOS (5000ms):
   // Busca pedidos frescos da API em background no painel do lojista
@@ -353,8 +524,8 @@ export function AdminPanel({ onExit, onGoToSuperAdmin, onViewStoreFront, initial
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col w-full max-w-full overflow-x-hidden bg-slate-900 text-slate-100">
-      {/* Aviso discreto / Botão para ativar som do alarme em dispositivos móveis (Safari/Chrome) */}
-      {!audioUnlocked && soundEnabled && (
+      {/* Aviso inicial exibido apenas se o dispositivo ainda não tiver aceite salvo no localStorage */}
+      {!alarmConsentSaved && !audioUnlocked && soundEnabled && (
         <div
           id="mobile-audio-activation-banner"
           onClick={handleActivateAudio}
@@ -377,6 +548,34 @@ export function AdminPanel({ onExit, onGoToSuperAdmin, onViewStoreFront, initial
           >
             <Volume2 className="h-3.5 w-3.5 text-emerald-800" />
             <span>Ativar Som do Alarme</span>
+          </button>
+        </div>
+      )}
+
+      {/* Aviso discreto exibido SOMENTE se o navegador bloquear a reprodução automática ao chegar um pedido */}
+      {alarmConsentSaved && soundEnabled && audioBlocked && (
+        <div
+          id="mobile-audio-blocked-banner"
+          onClick={handleRetryBlockedAudio}
+          className="bg-amber-500/95 hover:bg-amber-500 text-slate-950 px-3 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold shadow-sm transition z-40 shrink-0 border-b border-amber-300/60 cursor-pointer"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Volume2 className="h-4 w-4 shrink-0 text-slate-900 animate-pulse" />
+            <span className="truncate">
+              Som bloqueado pelo navegador por falta de toque recente.
+            </span>
+          </div>
+          <button
+            type="button"
+            id="btn-retry-blocked-audio"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleRetryBlockedAudio();
+            }}
+            className="bg-slate-950 hover:bg-slate-900 text-white font-bold px-3 py-1 rounded-lg text-xs transition shadow-xs shrink-0 cursor-pointer flex items-center gap-1.5 active:scale-95"
+          >
+            <Volume2 className="h-3.5 w-3.5 text-amber-400" />
+            <span>Tocar e Reativar Som</span>
           </button>
         </div>
       )}
@@ -535,7 +734,13 @@ export function AdminPanel({ onExit, onGoToSuperAdmin, onViewStoreFront, initial
             onClick={() => {
               toggleSound();
               if (!soundEnabled) {
-                void unlockAudioContext().then(() => playAudioActivatedConfirmation());
+                saveAlarmConsent();
+                setAlarmConsentSaved(true);
+                void unlockAudioContext().then((ok) => {
+                  setAudioUnlocked(ok);
+                  setAudioBlocked(false);
+                  if (ok) playAudioActivatedConfirmation();
+                });
               }
             }}
             className={`flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl transition shrink-0 ${
